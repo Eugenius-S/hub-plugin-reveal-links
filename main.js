@@ -7,7 +7,7 @@ const MAC = /Mac/i.test(navigator.platform || navigator.userAgent);
 // UI strings: English by default, Russian when the hub language is Russian (other languages fall back to English).
 const STR = {
   en: { open: "Open in Files ({key}-click: show in {app})", finder: "Finder", explorer: "Explorer" },
-  ru: { open: "Открыть в «Файлах» ({key}-клик — показать в {app})", finder: "Finder", explorer: "Проводнике" },
+  ru: { open: "Открыть в «Файлах» ({key}-клик показывает в {app})", finder: "Finder", explorer: "Проводнике" },
 };
 // hub.lang is read at use time, not at module load
 const t = (hub, k, v = {}) => {
