@@ -1,0 +1,19 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>reveal-links e2e</title>
+<style>body { font: 14px sans-serif; margin: 20px } .md { margin: 12px 0; padding: 8px; border: 1px solid #ccc }</style>
+<main id="feed"></main>
+<script type="module">
+  // what the plugin asked the browser to open, and errors: the scenarios read them
+  globalThis.__opens = []; globalThis.__errors = [];
+  const open = window.open.bind(window);
+  window.open = (...a) => { __opens.push(String(a[0])); return open(...a); };
+  addEventListener("error", (e) => __errors.push(String(e.message)));
+  addEventListener("unhandledrejection", (e) => __errors.push(String(e.reason)));
+  const q = new URLSearchParams(location.search);
+  globalThis.__rlPorts = [Number(q.get("proc"))];
+  const hub = { lang: "ru", snapshot: () => ({ files_port: Number(location.port), sessions: [] }) };
+  const { default: register } = await import("/main.js");
+  register(hub);
+  globalThis.__rlReady = true;
+</script>

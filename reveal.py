@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""The plugin's process: what the page cannot do by itself, on this computer only (it listens on 127.0.0.1).
+
+- POST /check {items: [text, ...]}: for each text that starts with an absolute path (D:/..., D:\\..., ~/..., /...), the
+  longest part of it that exists on the disk: {len, path, kind: file|dir} or null. The end of a path is found by the
+  folders' own listings, not guessed by the text: a name with spaces, "!" or Cyrillic is a part of the path when such a
+  file is there, and "file.md, check it" ends after "file.md".
+- GET /f/<path>: the file itself, as it is (a new tab of the browser, not the hub's "Files"); a relative address inside
+  an HTML file (an image next to it) resolves to the file next to it.
+- POST /open {path}: a folder opens in Explorer (Finder on Mac).
+- POST /reveal {path} | {path, cwd} | {root, rel, files_port}: the file selected in its folder (Explorer, Finder).
+- GET /hello: the page finds the process by it.
+
+Only a page of this computer (Origin from 127.0.0.1/localhost) gets answers to POST; the files go only to this computer's
+pages and to a tab opened directly. Nothing runs through a shell: the path is a real existing absolute path."""
+import json
+import mimetypes
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORTS = range(48731, 48739)   # the page tries them in order (main.js PORTS)
+WIN = os.name == "nt"
+MAC = sys.platform == "darwin"
+FOLD = WIN or MAC             # names are case-insensitive there
+LOOP = ("127.0.0.1", "localhost", "[::1]", "::1")
+LIST_TTL = 20                 # seconds a folder listing is kept
+MAX_ITEMS, MAX_TEXT = 300, 2000
+TEXT = {".md", ".markdown", ".txt", ".log", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".csv", ".tsv", ".ini", ".cfg",
+        ".conf", ".env", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".sh", ".ps1", ".bat", ".cmd",
+        ".sql", ".xml", ".srt", ".vtt", ".rs", ".go", ".java", ".kt", ".swift", ".c", ".h", ".cpp", ".cs", ".rb", ".lua"}
+SANDBOX = "sandbox allow-scripts allow-popups allow-forms allow-modals allow-downloads"
+
+
+def norm(name):
+    return name.casefold() if FOLD else name
+
+
+# ---- where a path in the text ends ----------------------------------------------------------------------------------
+def start(text):
+    """(base folder, index after it) for a text that starts with an absolute path, else None."""
+    if text.startswith(("~/", "~\\" if WIN else "~/")):
+        return os.path.expanduser("~"), 2
+    if WIN:
+        m = re.match(r"([A-Za-z]):[\\/]", text)
+        return (m.group(1).upper() + ":\\", 3) if m else None
+    return ("/", 1) if text.startswith("/") and not text.startswith("//") else None
+
+
+_lists, _lock = {}, threading.Lock()
+
+
+def names(folder):
+    """The folder's entries, grouped by the first (folded) letter; a short cache: one reply has many paths in one folder."""
+    now = time.monotonic()
+    with _lock:
+        got = _lists.get(folder)
+        if got and now - got[0] < LIST_TTL:
+            return got[1]
+    groups = {}
+    try:
+        with os.scandir(folder) as it:
+            for n, e in enumerate(it):
+                if n >= 50000:
+                    break
+                groups.setdefault(norm(e.name[:1]), []).append(e.name)
+    except OSError:
+        groups = {}
+    for g in groups.values():
+        g.sort(key=len, reverse=True)   # the longest name first: "Ads" and "Ads 2" — "Ads 2" when the text says so
+    with _lock:
+        if len(_lists) > 2000:
+            _lists.clear()
+        _lists[folder] = (now, groups)
+    return groups
+
+
+# after "folder/": the start of a name ("x.md", ".hidden"), not the end of a sentence ("folder/, then", "folder/.")
+NAME_GOES_ON = re.compile(r"[^\s,;:)\]}»\"'.]|\.\S")
+
+
+def bounded(rest, n):
+    """Does a name of length n end where the text's word ends: "file.md," yes, "file.mdx" or "file-v2" no."""
+    if n == len(rest):
+        return True
+    c = rest[n]
+    if c.isalnum() or c == "_":
+        return False
+    return not (c in ".-+@" and n + 1 < len(rest) and (rest[n + 1].isalnum() or rest[n + 1] == "_"))
+
+
+def entry(folder, rest):
+    """The longest entry of the folder the text starts with (its real name), or None."""
+    if not rest:
+        return None
+    seps = "/\\" if WIN else "/"
+    key = norm(rest)
+    for name in names(folder).get(norm(rest[:1]), ()):
+        if name in (".", "..") or any(s in name for s in seps):
+            continue
+        if key.startswith(norm(name)) and bounded(rest, len(name)):
+            return name
+    return None
+
+
+def longest(text):
+    """{len, path, kind} of the longest existing path at the start of the text, or None (also for a bare root)."""
+    if not isinstance(text, str):
+        return None
+    text = text[:MAX_TEXT]
+    st = start(text)
+    if not st:
+        return None
+    cur, i = st
+    best = None
+    seps = "/\\" if WIN else "/"
+    while True:
+        name = entry(cur, text[i:])
+        if not name:
+            break
+        cur, i = os.path.join(cur, name), i + len(name)
+        isdir = os.path.isdir(cur)
+        best = {"len": i, "path": cur, "kind": "dir" if isdir else "file"}
+        if isdir and i < len(text) and text[i] in seps:
+            i += 1
+            continue
+        return best
+    # the text goes on past a folder into a name the folder does not have: the path it means does not exist, and a link
+    # to only its folder would be a link to something else
+    if best and best["kind"] == "dir" and i > best["len"] and NAME_GOES_ON.match(text, i):
+        return None
+    return best
+
+
+# ---- opening ----------------------------------------------------------------------------------------------------------
+def real_path(path):
+    """An absolute existing path as the system knows it, or None."""
+    if not isinstance(path, str) or not path or "\0" in path or '"' in path:
+        return None
+    path = os.path.expanduser(path)
+    if not os.path.isabs(path) or (WIN and not re.match(r"[A-Za-z]:[\\/]", path)):   # no \\server\share
+        return None
+    path = os.path.normpath(path)
+    return path if os.path.exists(path) else None
+
+
+def files_roots(port):
+    """The hub's "Files" roots (name -> folder) for a link of the feed (#/<root>/<path>); the same computer."""
+    try:
+        port = int(port)
+        if not 1 <= port <= 65535:
+            return {}
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{port}/api/roots", timeout=3) as r:
+            return {x["name"]: x["path"] for x in json.load(r) if isinstance(x, dict)}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def locate(body):
+    """The real path a reveal is asked for: an absolute path, a relative one from the session folder, or a "Files" root
+    and a path in it (only inside the root)."""
+    path, cwd = body.get("path"), body.get("cwd")
+    hit = real_path(path)
+    if not hit and isinstance(path, str) and isinstance(cwd, str) and real_path(cwd):
+        hit = real_path(os.path.join(cwd, path))
+    if hit or not isinstance(body.get("root"), str):
+        return hit
+    folder = files_roots(body.get("files_port") or 8788).get(body["root"])
+    if not folder or not isinstance(body.get("rel"), str):
+        return None
+    hit = real_path(os.path.join(folder, body["rel"]))
+    base = os.path.normcase(os.path.normpath(folder))
+    if hit and (os.path.normcase(hit) == base or os.path.normcase(hit).startswith(base.rstrip("\\/") + os.sep)):
+        return hit
+    return None
+
+
+def reveal_command(path):
+    """The file selected in its folder. Windows: a string — Explorer wants /select,"path" with the quotes around the path
+    alone (a list quotes the whole "/select,path" and Explorer opens Documents); a path never has a quote in it."""
+    if WIN:
+        return f'explorer /select,"{path}"'
+    return ["open", "-R", path] if MAC else ["xdg-open", os.path.dirname(path)]
+
+
+def open_command(path):
+    """A folder opened in the file manager."""
+    if WIN:
+        return f'explorer "{path}"'
+    return ["open", path] if MAC else ["xdg-open", path]
+
+
+def launch(cmd):
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     close_fds=True)
+
+
+# ---- the server -------------------------------------------------------------------------------------------------------
+def loopback(hostport):
+    """Is "host:port" (a Host header, an Origin's netloc) this computer: a site that resolves its name to 127.0.0.1 has
+    its own name here, and gets nothing."""
+    host = (hostport or "").rsplit(":", 1)[0] if not (hostport or "").startswith("[") else hostport.split("]")[0] + "]"
+    return host in LOOP
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "reveal-links"
+    launch = staticmethod(launch)   # tests replace it
+
+    def log_message(self, *a):
+        pass
+
+    def origin_ok(self):
+        o = urllib.parse.urlsplit(self.headers.get("Origin") or "")
+        return o.scheme == "http" and loopback(o.netloc)
+
+    def reply(self, code, body, extra=None):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if self.origin_ok():
+            self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
+            self.send_header("Vary", "Origin")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        if not loopback(self.headers.get("Host")) or not self.origin_ok():
+            return self.reply(403, {"error": "forbidden"})
+        self.reply(204, {}, {"Access-Control-Allow-Methods": "POST, GET",
+                             "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600"})
+
+    def do_POST(self):
+        if not loopback(self.headers.get("Host")) or not self.origin_ok():
+            return self.reply(403, {"error": "forbidden"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(min(n, 1 << 20)) or b"{}") if n <= 1 << 20 else None
+        except (ValueError, OSError):
+            body = None
+        if not isinstance(body, dict):
+            return self.reply(400, {"error": "bad request"})
+        route = self.path.split("?")[0]
+        if route == "/check":
+            items = body.get("items")
+            if not isinstance(items, list):
+                return self.reply(400, {"error": "bad request"})
+            return self.reply(200, {"items": [longest(x) for x in items[:MAX_ITEMS]]})
+        if route in ("/reveal", "/open"):
+            path = locate(body)
+            if not path:
+                return self.reply(404, {"error": "not found"})
+            if route == "/open" and not os.path.isdir(path):
+                return self.reply(400, {"error": "not a folder"})
+            try:
+                self.launch(reveal_command(path) if route == "/reveal" else open_command(path))
+            except OSError as e:
+                return self.reply(500, {"error": str(e)})
+            return self.reply(200, {"ok": True})
+        self.reply(404, {"error": "not found"})
+
+    def file_allowed(self):
+        """A file goes to: a tab opened directly or from a page (a navigation), this computer's pages, and an HTML file
+        of its own (its images: a sandboxed page has no origin, its referrer is this server). Another site's page cannot
+        load or embed it."""
+        h = self.headers
+        site, mode, dest = h.get("Sec-Fetch-Site"), h.get("Sec-Fetch-Mode"), h.get("Sec-Fetch-Dest")
+        if site in (None, "same-origin", "same-site", "none"):
+            return True
+        if mode == "navigate" and dest == "document":
+            return True
+        ref = urllib.parse.urlsplit(h.get("Referer") or "")
+        return ref.scheme == "http" and ref.netloc == h.get("Host")
+
+    def do_GET(self):
+        if not loopback(self.headers.get("Host")):
+            return self.reply(403, {"error": "forbidden"})
+        route = urllib.parse.urlsplit(self.path).path
+        if route == "/hello":
+            return self.reply(200, {"plugin": "reveal-links", "os": "windows" if WIN else "mac" if MAC else "linux"})
+        if route == "/roots":   # the "Files" roots, for the feed's links #/<root>/<path> (the page cannot ask Files itself)
+            if not self.origin_ok():
+                return self.reply(403, {"error": "forbidden"})
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            return self.reply(200, {"roots": files_roots((q.get("files_port") or ["8788"])[0])})
+        if not route.startswith("/f/"):
+            return self.reply(404, {"error": "not found"})
+        if not self.file_allowed():
+            return self.reply(403, {"error": "forbidden"})
+        rel = urllib.parse.unquote(route[3:])
+        path = real_path(rel if WIN else "/" + rel)
+        if not path or not os.path.isfile(path):
+            return self.reply(404, {"error": "not found"})
+        self.send_file(path)
+
+    def send_file(self, path):
+        ext = os.path.splitext(path)[1].lower()
+        kind = "text/plain; charset=utf-8" if ext in TEXT else mimetypes.guess_type(path)[0] or "application/octet-stream"
+        if kind.startswith("text/html"):
+            kind = "text/html; charset=utf-8"
+        size = os.path.getsize(path)
+        start, end, code = 0, size - 1, 200
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
+        if m and size and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start, end = int(m.group(1)), min(int(m.group(2) or size - 1), size - 1)
+            else:
+                start = max(0, size - int(m.group(2)))
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            code = 206
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(end - start + 1 if size else 0))
+        self.send_header("Accept-Ranges", "bytes")
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if ext != ".pdf":   # the browser's PDF viewer does not open in a sandbox
+            self.send_header("Content-Security-Policy", SANDBOX)
+        self.end_headers()
+        if not size:
+            return
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                left = end - start + 1
+                while left > 0:
+                    chunk = f.read(min(left, 1 << 16))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (OSError, ConnectionError):
+            pass
+
+
+class Server(ThreadingHTTPServer):
+    # Windows: SO_REUSEADDR lets a second socket take a port that is in use, so "the first free port" would not be one;
+    # the exclusive flag keeps a port another program listens on away from us
+    allow_reuse_address = not WIN
+    daemon_threads = True
+
+    def server_bind(self):
+        if WIN and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):   # a tab closed mid-answer is not news for the log
+            super().handle_error(request, client_address)
+
+
+def serve(ports=PORTS):
+    """The first free port of the range; none free — None (the page then works as without the process)."""
+    for port in ports:
+        try:
+            return Server(("127.0.0.1", port), Handler)
+        except OSError:
+            continue
+    return None
+
+
+def main():
+    srv = serve()
+    if not srv:
+        print(f"reveal-links: ports {PORTS.start}-{PORTS.stop - 1} are taken", file=sys.stderr, flush=True)
+        time.sleep(300)   # not a restart every minute: hub-up starts it again after this
+        return 1
+    print(f"reveal-links: 127.0.0.1:{srv.server_address[1]}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

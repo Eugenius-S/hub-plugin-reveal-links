@@ -1,15 +1,19 @@
 {
   "name": "reveal-links",
   "icon": "icon.png",
-  "description": "A file link in chat opens it in the hub's Files; Cmd-click (Ctrl-click on Windows) shows the file in Finder or Explorer",
-  "why": "A file from a reply is right there in its folder",
-  "version": "1.3.1",
+  "description": "Any file path in chat becomes a link, with or without backticks: a click opens the file itself in a new tab, Cmd-click (Ctrl-click on Windows) shows it in Finder or Explorer",
+  "why": "A file from a reply opens in one click, and its folder in one more",
+  "version": "1.4.0",
   "hub": "^1.10",
   "web": "main.js",
+  "run": [
+    "python3",
+    "reveal.py"
+  ],
   "i18n": {
     "ru": {
-      "description": "Ссылка на файл в чате открывает его в «Файлах» хаба, а ⌘-клик (Ctrl-клик на Windows) показывает файл в Finder или Проводнике",
-      "why": "Файл из ответа сразу видно в его папке"
+      "description": "Любой путь к файлу в чате становится ссылкой, с бэктиками и без: клик открывает сам файл в новой вкладке, ⌘-клик (Ctrl-клик на Windows) показывает его в Finder или Проводнике",
+      "why": "Файл из ответа открывается одним кликом, его папка — ещё одним"
     }
   }
 }
