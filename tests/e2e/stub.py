@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -27,7 +28,7 @@ note = os.path.join(disk, "note.txt")
 with open(note, "w", encoding="utf-8", newline="") as f:
     f.write("заметка\n")
 
-launched, opened = [], []
+launched, opened, hub, mode = [], [], [], ["off"]
 reveal.Handler.launch = staticmethod(launched.append)
 proc = reveal.serve(range(48760, 48790))
 
@@ -57,8 +58,35 @@ class Page(http.server.BaseHTTPRequestHandler):
             opened.append(urllib.parse.parse_qs(u.query).get("path", [""])[0])
             return self.send(200, "files", "text/plain; charset=utf-8")
         if u.path == "/launched":
-            return self.send(200, json.dumps({"launched": launched, "opened": opened}), "application/json")
+            return self.send(200, json.dumps({"launched": launched, "opened": opened, "hub": hub}), "application/json")
+        if u.path == "/mode":   # how the stub hub answers /api/launch: ok, off (403, the setting), err (500), slow (ok later)
+            mode[0] = urllib.parse.parse_qs(u.query).get("launch", ["off"])[0]
+            hub.clear()
+            return self.send(200, "{}", "application/json")
         return self.send(404, "no", "text/plain")
+
+    def do_POST(self):
+        """The hub page's own API the plugin asks for a .md click: /api/paths (where a path leads in "Files") and
+        /api/launch (open it in its app). Every request is recorded with its X-Hub header."""
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        hub.append({"route": self.path, "body": body, "x_hub": self.headers.get("X-Hub")})
+        if self.path == "/api/paths":
+            proj = os.path.join(disk, *DEEP[:3])
+            out = []
+            for it in body.get("items") or []:
+                p = os.path.normpath(it.get("path") or "")
+                rel = os.path.relpath(p, proj) if os.path.isfile(p) and p.startswith(proj + os.sep) else ""
+                out.append({"open": "#/proj/" + urllib.parse.quote(rel.replace(os.sep, "/"))} if rel else {})
+            return self.send(200, json.dumps({"items": out}), "application/json")
+        if self.path == "/api/launch":
+            if mode[0] == "slow":
+                time.sleep(1.5)
+            if mode[0] in ("ok", "slow"):
+                return self.send(200, json.dumps({"ok": True}), "application/json")
+            if mode[0] == "err":
+                return self.send(500, json.dumps({"error": "boom"}), "application/json")
+            return self.send(403, json.dumps({"error": "off"}), "application/json")
+        return self.send(404, "{}", "application/json")
 
 
 page = reveal.Server(("127.0.0.1", 0), Page)

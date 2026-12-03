@@ -6,6 +6,10 @@ path that exists becomes a link, and the link covers the part that exists.
 
 - A plain click opens the file itself in a new tab, as it is (text as text, pictures, video, PDF); a folder opens in
   Finder or Explorer.
+- A plain click on a `.md` file opens it in its app on this computer when the hub allows it (a hub with
+  the setting "Open .md files in their app", `files.open_md_in_app`, turned on). Where the hub refuses (the
+  setting is off, the file is outside the hub's folders), the click opens a tab as above. A second click while the first
+  one is on its way asks nothing.
 - Cmd-click (Ctrl-click on Windows) opens the folder with the file selected: Finder on Mac, Explorer on Windows.
 - The hub's own file links get the same clicks.
 

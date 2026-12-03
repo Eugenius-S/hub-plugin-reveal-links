@@ -187,6 +187,73 @@ try {
   for (let i = 0; i < 40 && (await record()).launched.length < 3; i++) await sleep(100);
   rec = await record();
   check(JSON.stringify(rec.launched[2]) === JSON.stringify(S.reveal), "Ctrl-click on a core link shows the file", JSON.stringify(rec.launched));
+
+  // 9. a .md file in its app: the hub said ok, so no tab; the path goes through /api/paths, both with X-Hub
+  const mode = (m) => fetch(`http://127.0.0.1:${S.page}/mode?launch=${m}`);
+  const hubAsked = async () => (await record()).hub;
+  const launches = async () => (await hubAsked()).filter((h) => h.route === "/api/launch");
+  const relPath = decodeURIComponent(rel);
+  await closeOthers();
+  await mode("ok");
+  await click("#plain a.rl-link");
+  for (let i = 0; i < 40 && !(await launches()).length; i++) await sleep(100);
+  await sleep(800);
+  let asked = await hubAsked();
+  check(JSON.stringify(asked.map((h) => h.route)) === JSON.stringify(["/api/paths", "/api/launch"]),
+    "a click on a .md asks the hub where it is, then to open it", JSON.stringify(asked));
+  check(JSON.stringify(asked.at(-1)?.body) === JSON.stringify({ root: "proj", path: relPath }), "…by its root and path",
+    JSON.stringify(asked.at(-1)?.body));
+  check(asked.every((h) => h.x_hub === "1"), "…as the page asks (X-Hub)");
+  check(others().length === 0, "the hub opened it: no tab", others().join(" "));
+
+  // 10. a core feed link already knows its root and path: straight to /api/launch
+  await mode("ok");
+  await click("#core a");
+  for (let i = 0; i < 40 && !(await launches()).length; i++) await sleep(100);
+  await sleep(800);
+  asked = await hubAsked();
+  check(asked.length === 1 && JSON.stringify(asked[0].body) === JSON.stringify({ root: "proj", path: relPath }),
+    "a core link to a .md opens in its app by its own root and path", JSON.stringify(asked));
+  check(others().length === 0, "…no tab", others().join(" "));
+
+  // 11. the hub refuses (the setting off, an error): the click works as before, one tab with the file
+  for (const m of ["off", "err"]) {
+    await closeOthers();
+    await mode(m);
+    await click("#plain a.rl-link");
+    for (let i = 0; i < 40 && !others().some((u) => u.includes("/f/")); i++) await sleep(100);
+    const t = others();
+    check(t.length === 1 && t[0].startsWith(`http://127.0.0.1:${S.proc}/f/`), `refused (${m}): the file opens in a tab as before`,
+      t.join(" "));
+    check((await launches()).length === 1, `refused (${m}): the hub was asked once`);
+  }
+
+  // 12. not a .md: as before, the hub is not asked
+  await closeOthers();
+  await mode("ok");
+  await click("#wait a.rl-link");
+  for (let i = 0; i < 40 && !others().some((u) => u.includes("/f/")); i++) await sleep(100);
+  check(others().length === 1, "a click on a .txt opens it in a tab as before", others().join(" "));
+  check((await hubAsked()).length === 0, "…and asks the hub nothing", JSON.stringify(await hubAsked()));
+
+  // 13. Ctrl-click on a .md still shows it in Explorer (Finder), the hub is not asked
+  await closeOthers();
+  const shown = (await record()).launched.length;
+  await click("#plain a.rl-link", { modifiers: MOD });
+  for (let i = 0; i < 40 && (await record()).launched.length === shown; i++) await sleep(100);
+  await sleep(500);
+  check((await record()).launched.length === shown + 1 && (await hubAsked()).length === 0,
+    "Ctrl-click on a .md shows it in Explorer, not in its app", JSON.stringify(await hubAsked()));
+
+  // 14. a double click, and a second click while the hub still answers: one launch
+  await mode("slow");
+  await click("#plain a.rl-link", { count: 2 });
+  await sleep(300);
+  await click("#plain a.rl-link");
+  await sleep(2500);
+  check((await launches()).length === 1, "clicks while a launch is on its way ask the hub once", JSON.stringify(await launches()));
+  check(others().length === 0, "…no tab", others().join(" "));
+  check(await js("__errors.length") === 0, "no errors on the page", await js("JSON.stringify(__errors)"));
 } catch (e) {
   failed++;
   console.log(`FAIL ${e.stack || e}`);

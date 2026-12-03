@@ -2,7 +2,8 @@
 // in Explorer (Finder on Mac); Cmd-click (Ctrl-click on Windows) shows the file selected in its folder. Any absolute path
 // in a reply counts, with or without backticks: D:/..., D:\..., /Users/..., ~/..., with spaces, "!" and Cyrillic. Where
 // a path ends is decided by the plugin's process (reveal.py) by the disk itself: what does not exist stays text.
-// Only on the hub computer: the files and the windows are its own.
+// Only on the hub computer: the files and the windows are its own. A .md file opens in its app when the hub allows it
+// (its /api/launch); otherwise in a tab, as any file.
 const LOCAL = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname);
 const MAC = /Mac/i.test(navigator.platform || navigator.userAgent);
 // reveal.py PORTS; tests point the page at their own process
@@ -55,6 +56,37 @@ async function call(route, body) {
 }
 // the file itself, from the process: /f/<path>, so a relative address inside an HTML file finds its neighbours
 const fileUrl = (path) => `${base}/f/${path.split(/[\\/]+/).filter(Boolean).map(encodeURIComponent).join("/")}`;
+
+// ---- a .md file in its app ------------------------------------------------------------------------------------------
+// The hub can open a .md file in this computer's app for it (its setting files.open_md_in_app, POST /api/launch on the
+// page's own server, as the page itself asks it: X-Hub, same origin). The hub checks everything (the setting, this
+// computer, a file in the owner's folders); on any refusal the link works as before. One budget for both requests, short:
+// a window.open after it still counts as the click's own.
+const MD = /\.md$/i;
+const LAUNCH_MS = 3500;
+async function hubPost(route, body, signal) {
+  try {
+    const r = await fetch(route, { method: "POST", headers: { "Content-Type": "application/json", "X-Hub": "1" },
+      body: JSON.stringify(body), signal });
+    return r.ok ? await r.json() : null;
+  } catch {
+    return null;
+  }
+}
+// -> true when the hub opened the file. Where "Files" finds it: a feed link already says (#/<root>/<path>), any other
+// path the hub resolves the way it resolves paths in replies (/api/paths)
+async function launchMd(t) {
+  const signal = AbortSignal.timeout(LAUNCH_MS);
+  let { root, rel } = t.ask;
+  if (!root) {
+    const item = { path: t.ask.path, ...(t.ask.cwd ? { cwd: t.ask.cwd } : {}) };
+    const m = (await hubPost("/api/paths", { items: [item] }, signal))?.items?.[0]?.open?.match(/^#\/([^/?]+)\/([^?]+)/);
+    if (!m) return false;
+    try { root = decodeURIComponent(m[1]); rel = decodeURIComponent(m[2]); } catch { return false; }
+  }
+  return (await hubPost("/api/launch", { root, path: rel }, signal))?.ok === true;
+}
+let launching = null;   // a launch in flight: another click meanwhile asks nothing
 
 // "Files" roots (name -> folder) for the feed's links #/<root>/<path>; asked through the process, kept a minute
 let roots = null, rootsAt = 0;
@@ -276,14 +308,15 @@ export default function register(hub) {
     if (e.detail > 1) return;   // the second click of a double click: the first one already opened it
     const reveal = MAC ? e.metaKey : e.ctrlKey;
     const files = () => { if (t.files) window.open(t.files, "_blank", "noopener"); };
-    if (reveal) {
-      call("/reveal", t.ask).then((r) => { if (!r) files(); });   // no process: "Files", as before
-    } else if (t.kind === "dir") {
-      call("/open", t.ask).then((r) => { if (!r) files(); });
-    } else if (base && t.path && cached(t.path) !== null) {
-      window.open(fileUrl(t.path), "_blank", "noopener");   // the file itself, in a new tab
-    } else {
-      files();
+    if (reveal || t.kind === "dir") {   // no process: "Files", as before
+      call(reveal ? "/reveal" : "/open", t.ask).then((r) => { if (!r) files(); });
+      return;
     }
+    // what a plain click on a file did before: the file itself in a new tab, or "Files" without the process
+    const tab = base && t.path && cached(t.path) !== null ? fileUrl(t.path) : t.files;
+    const before = () => { if (tab) window.open(tab, "_blank", "noopener"); };
+    if (!MD.test(t.path || t.ask.rel || t.ask.path || "")) return before();
+    if (launching) return;   // the first click is still asking
+    launching = launchMd(t).then((ok) => { if (!ok) before(); }).finally(() => { launching = null; });
   }, true);
 }
