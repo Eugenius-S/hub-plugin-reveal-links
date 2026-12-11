@@ -1,1 +1,3 @@
 __pycache__/
+process.json
+process.json.*.tmp

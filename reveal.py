@@ -9,14 +9,21 @@
   an HTML file (an image next to it) resolves to the file next to it.
 - POST /open {path}: a folder opens in Explorer (Finder on Mac).
 - POST /reveal {path} | {path, cwd} | {root, rel, files_port}: the file selected in its folder (Explorer, Finder).
-- GET /hello: the page finds the process by it.
+- GET /hello: whether the process is alive (no CORS: for a check by hand, the page reads process.json).
 
-Only a page of this computer (Origin from 127.0.0.1/localhost) gets answers to POST; the files go only to this computer's
-pages and to a tab opened directly. Nothing runs through a shell: the path is a real existing absolute path."""
+Who gets answers: only the hub's page. Every start makes a new key and writes it with the port into process.json in the
+plugin folder; the hub serves that file only to its own page (/ext/<plugin>/process.json, same origin, the hub checks
+Host), and the page sends the key in the X-Reveal-Token header. Without the key (any other page on any localhost port,
+which knows the port range) POST /check, /reveal, /open and GET /roots answer 403 and do nothing. The second layer: Origin
+and Host must be 127.0.0.1/localhost. The files (GET /f/) go only to this computer's pages and to a tab opened directly.
+Nothing runs through a shell: the path is a real existing absolute path."""
+import atexit
+import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -26,7 +33,10 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PORTS = range(48731, 48739)   # the page tries them in order (main.js PORTS)
+PORTS = range(48731, 48739)   # the first free one; the page learns which from DOOR
+HERE = os.path.dirname(os.path.abspath(__file__))
+DOOR = "process.json"         # {port, token}: the hub serves it to its own page only (main.js findProcess)
+HEADER = "X-Reveal-Token"
 WIN = os.name == "nt"
 MAC = sys.platform == "darwin"
 FOLD = WIN or MAC             # names are case-insensitive there
@@ -214,6 +224,7 @@ def loopback(hostport):
 class Handler(BaseHTTPRequestHandler):
     server_version = "reveal-links"
     launch = staticmethod(launch)   # tests replace it
+    ok = False                      # this request passed trusted(): its answers carry the CORS header
 
     def log_message(self, *a):
         pass
@@ -222,29 +233,45 @@ class Handler(BaseHTTPRequestHandler):
         o = urllib.parse.urlsplit(self.headers.get("Origin") or "")
         return o.scheme == "http" and loopback(o.netloc)
 
-    def reply(self, code, body, extra=None):
+    def key_ok(self):
+        """The request carries this start's key: it comes from the hub's page (the only one the hub gives the key to)."""
+        token = getattr(self.server, "token", "")
+        got = self.headers.get(HEADER) or ""
+        return bool(token) and hmac.compare_digest(got.encode(), token.encode())
+
+    def trusted(self):
+        """The hub's page: this computer's Host and Origin, and the key."""
+        return loopback(self.headers.get("Host")) and self.origin_ok() and self.key_ok()
+
+    def reply(self, code, body, extra=None, cors=False):
+        """cors: the page may read the answer (the trusted page, or a preflight of this computer's page); a refused
+        request gets no CORS header, so another page learns nothing from it."""
         data = json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        if self.origin_ok():
+        self.send_header("Vary", "Origin")
+        if (cors or self.ok) and self.origin_ok():
             self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
-            self.send_header("Vary", "Origin")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
     def do_OPTIONS(self):
+        """A preflight carries no header values, so the key is checked on the request itself; another site's preflight
+        is refused here already."""
         if not loopback(self.headers.get("Host")) or not self.origin_ok():
             return self.reply(403, {"error": "forbidden"})
         self.reply(204, {}, {"Access-Control-Allow-Methods": "POST, GET",
-                             "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600"})
+                             "Access-Control-Allow-Headers": f"Content-Type, {HEADER}",
+                             "Access-Control-Max-Age": "600"}, cors=True)
 
     def do_POST(self):
-        if not loopback(self.headers.get("Host")) or not self.origin_ok():
+        if not self.trusted():   # nothing is checked or opened before this
             return self.reply(403, {"error": "forbidden"})
+        self.ok = True
         try:
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(min(n, 1 << 20)) or b"{}") if n <= 1 << 20 else None
@@ -291,8 +318,9 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/hello":
             return self.reply(200, {"plugin": "reveal-links", "os": "windows" if WIN else "mac" if MAC else "linux"})
         if route == "/roots":   # the "Files" roots, for the feed's links #/<root>/<path> (the page cannot ask Files itself)
-            if not self.origin_ok():
+            if not self.trusted():
                 return self.reply(403, {"error": "forbidden"})
+            self.ok = True
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             return self.reply(200, {"roots": files_roots((q.get("files_port") or ["8788"])[0])})
         if not route.startswith("/f/"):
@@ -367,22 +395,58 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(ports=PORTS):
-    """The first free port of the range; none free — None (the page then works as without the process)."""
+def write_door(folder, port, token):
+    """DOOR in the folder, whole or not at all (a page never reads half of it); on Mac and Linux only for its owner.
+    -> the path, or None when the folder is read-only (the page then works as without the process)."""
+    path = os.path.join(folder, DOOR)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"port": port, "token": token}, f)
+        os.replace(tmp, path)
+        return path
+    except OSError as e:
+        print(f"reveal-links: cannot write {path}: {e}", file=sys.stderr, flush=True)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return None
+
+
+def drop_door(path, token):
+    """The key file goes away with the process, if it is still this start's."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            if json.load(f).get("token") == token:
+                os.remove(path)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def serve(ports=PORTS, door=None):
+    """The first free port of the range with a new key; door: the folder for DOOR (None: no file). None free — None
+    (the page then works as without the process)."""
     for port in ports:
         try:
-            return Server(("127.0.0.1", port), Handler)
+            srv = Server(("127.0.0.1", port), Handler)
         except OSError:
             continue
+        srv.token = secrets.token_urlsafe(32)
+        srv.door = write_door(door, port, srv.token) if door else None
+        return srv
     return None
 
 
 def main():
-    srv = serve()
+    srv = serve(door=HERE)
     if not srv:
         print(f"reveal-links: ports {PORTS.start}-{PORTS.stop - 1} are taken", file=sys.stderr, flush=True)
         time.sleep(300)   # not a restart every minute: hub-up starts it again after this
         return 1
+    if srv.door:
+        atexit.register(drop_door, srv.door, srv.token)
     print(f"reveal-links: 127.0.0.1:{srv.server_address[1]}", flush=True)
     srv.serve_forever()
 

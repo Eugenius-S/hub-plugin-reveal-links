@@ -6,8 +6,10 @@
 // (its /api/launch); otherwise in a tab, as any file.
 const LOCAL = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname);
 const MAC = /Mac/i.test(navigator.platform || navigator.userAgent);
-// reveal.py PORTS; tests point the page at their own process
-const PORTS = globalThis.__rlPorts || [48731, 48732, 48733, 48734, 48735, 48736, 48737, 48738];
+// The process writes its port and this start's key next to this file (reveal.py DOOR); the hub serves it to its own page
+// only, and the process answers only requests with the key
+const DOOR = new URL("process.json", import.meta.url);
+const KEY_HEADER = "X-Reveal-Token";
 const HOST = location.hostname === "localhost" ? "localhost" : "127.0.0.1";   // the process listens on 127.0.0.1 only
 
 // UI strings: English by default, Russian when the hub language is Russian (other languages fall back to English).
@@ -24,7 +26,7 @@ const say = (hub, k, v = {}) => {
 };
 
 // ---- the process ----------------------------------------------------------------------------------------------------
-let base = null, looking = null, lastLook = 0;
+let base = null, key = "", looking = null, lastLook = 0;
 const LOOK_AGAIN_MS = 30000;
 function findProcess() {
   if (base) return Promise.resolve(base);
@@ -32,22 +34,25 @@ function findProcess() {
   if (Date.now() - lastLook < LOOK_AGAIN_MS) return Promise.resolve(null);
   lastLook = Date.now();
   looking = (async () => {
-    for (const port of PORTS) {
-      const at = `http://${HOST}:${port}`;
-      try {
-        const r = await fetch(`${at}/hello`, { signal: AbortSignal.timeout(1500) });
-        if (r.ok && (await r.json()).plugin === "reveal-links") return (base = at);
-      } catch { /* not this port */ }
+    try {
+      const r = await fetch(DOOR, { cache: "no-store", signal: AbortSignal.timeout(1500) });
+      const d = r.ok ? await r.json() : null;
+      if (!Number.isInteger(d?.port) || typeof d?.token !== "string" || !d.token) return null;
+      key = d.token;
+      return (base = `http://${HOST}:${d.port}`);
+    } catch {
+      return null;   // no process (not installed with it, not started yet)
     }
-    return null;
   })().finally(() => { looking = null; });
   return looking;
 }
+const keyed = (extra = {}) => ({ ...extra, [KEY_HEADER]: key });
 async function call(route, body) {
   if (!base) return null;
   try {
-    const r = await fetch(base + route, { method: "POST", headers: { "Content-Type": "application/json" },
+    const r = await fetch(base + route, { method: "POST", headers: keyed({ "Content-Type": "application/json" }),
       body: JSON.stringify(body), signal: AbortSignal.timeout(8000) });
+    if (r.status === 403) { base = null; lastLook = 0; }   // a new start has a new key: read it again next time
     return r.ok ? await r.json() : null;
   } catch {
     base = null;   // the process went away (a restart): look for it again next time
@@ -95,7 +100,7 @@ async function loadRoots(snap) {
   rootsAt = Date.now();
   try {
     const r = await fetch(`${base}/roots?files_port=${encodeURIComponent(snap?.files_port || 8788)}`,
-      { signal: AbortSignal.timeout(5000) });
+      { headers: keyed(), signal: AbortSignal.timeout(5000) });
     if (r.ok) roots = (await r.json()).roots || roots;
   } catch { /* stays as it was */ }
   return roots;

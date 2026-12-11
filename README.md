@@ -26,8 +26,13 @@ The plugin runs `reveal.py` (Python stdlib only). It is a small server on `127.0
 - opens Finder or Explorer (`POST /reveal`, `POST /open`): only for a path that exists, without a shell
   (`open -R <path>` on Mac, `explorer /select,"<path>"` on Windows).
 
-It answers only pages of this computer (`Origin` and `Host` must be `localhost` or `127.0.0.1`), so other sites cannot
-read files or open windows through it. Without the process the plugin works as before: a click opens the hub's "Files".
+It answers only the hub's page. On every start it makes a new key and writes it with its port into `process.json` in
+the plugin folder; the hub serves that file only to its own page (same origin, the hub checks `Host`, no CORS for other
+pages), and the page sends the key in the `X-Reveal-Token` header. A request without the key, from any other page on
+any `localhost` port, gets 403: no path is checked, no window opens, and the refusal carries no CORS header. `Origin`
+and `Host` must still be `localhost` or `127.0.0.1` (the second layer). A file tab (`GET /f/<path>`) stays as before:
+a tab opened directly or a page of this computer. Without the process the plugin works as before: a click opens the
+hub's "Files".
 
 Install: Settings -> Plugins -> Available -> reveal-links. The process is a separate right: the hub asks to allow it.
 

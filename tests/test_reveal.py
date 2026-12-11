@@ -115,13 +115,18 @@ class Server(Disk):
         super().setUp()
         self.launched = []
         reveal.Handler.launch = staticmethod(self.launched.append)
-        self.srv = reveal.serve(range(48760, 48790))
+        self.door = tempfile.TemporaryDirectory()
+        self.srv = reveal.serve(range(48760, 48790), door=self.door.name)
         self.port = self.srv.server_address[1]
+        with open(os.path.join(self.door.name, reveal.DOOR), encoding="utf-8") as f:
+            self.key = json.load(f)
+        self.PAGE = {"Origin": "http://127.0.0.1:8787", reveal.HEADER: self.key.get("token", "")}
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
 
     def tearDown(self):
         self.srv.shutdown()
         self.srv.server_close()
+        self.door.cleanup()
         reveal.Handler.launch = staticmethod(reveal.launch)
         super().tearDown()
 
@@ -136,8 +141,6 @@ class Server(Disk):
         out = r.status, dict(r.getheaders()), r.read()
         c.close()
         return out
-
-    PAGE = {"Origin": "http://127.0.0.1:8787"}
 
     def url(self, path):
         from urllib.parse import quote
@@ -166,7 +169,9 @@ class Server(Disk):
         self.assertEqual(self.req("POST", "/check", {"items": [item]},
                                   {**self.PAGE, "Host": f"evil.example:{self.port}"})[0], 403)
         self.assertEqual(self.req("OPTIONS", "/check", None, {"Origin": "https://evil.example"})[0], 403)
-        self.assertEqual(self.req("OPTIONS", "/check", None, self.PAGE)[0], 204)
+        code, h, _ = self.req("OPTIONS", "/check", None, {"Origin": "http://127.0.0.1:8787"})
+        self.assertEqual(code, 204)
+        self.assertIn(reveal.HEADER, h["Access-Control-Allow-Headers"])
 
     def test_the_file_as_it_is_with_a_range(self):
         code, h, body = self.req("GET", self.url(self.md), None, {"Sec-Fetch-Site": "same-site"})
@@ -199,6 +204,40 @@ class Server(Disk):
         self.assertEqual(self.req("POST", "/reveal", {"path": self.md + "x"}, self.PAGE)[0], 404)
         self.assertEqual(self.req("POST", "/reveal", {"path": self.md}, {"Origin": "https://evil.example"})[0], 403)
         self.assertEqual(len(self.launched), 2)
+
+    def test_the_door_file_names_this_process_and_its_key(self):
+        self.assertEqual(self.key["port"], self.port)
+        self.assertGreaterEqual(len(self.key["token"]), 32)
+        other = reveal.serve(range(self.port + 1, self.port + 20), door=self.door.name)
+        try:   # every start has its own key: an old one opens nothing
+            with open(os.path.join(self.door.name, reveal.DOOR), encoding="utf-8") as f:
+                self.assertNotEqual(json.load(f)["token"], self.key["token"])
+        finally:
+            other.server_close()
+
+    def test_a_page_without_the_key_gets_403_and_nothing_happens(self):
+        """Any page of this computer (another app on another localhost port) knows the port range: without the key it
+        neither probes paths nor opens windows, and its 403 carries no CORS header it could read."""
+        item = self.md.replace("\\", "/")
+        local = {"Origin": "http://localhost:3000"}
+        for key in (None, "", "wrong", self.key["token"][:-1] + "x"):
+            h = dict(local, **({reveal.HEADER: key} if key is not None else {}))
+            for route, body in (("/check", {"items": [item]}), ("/reveal", {"path": self.md}),
+                                ("/open", {"path": self.deep})):
+                code, hdrs, out = self.req("POST", route, body, h)
+                self.assertEqual(code, 403, (route, key))
+                self.assertNotIn("Access-Control-Allow-Origin", hdrs)
+                self.assertNotIn(b"len", out)
+            self.assertEqual(self.req("GET", "/roots?files_port=1", None, h)[0], 403, key)
+        self.assertEqual(self.launched, [])
+        # the key from a foreign site is still refused: Origin and Host stay the second layer
+        for h in ({"Origin": "https://evil.example", reveal.HEADER: self.key["token"]},
+                  {**self.PAGE, "Host": f"evil.example:{self.port}"}):
+            self.assertEqual(self.req("POST", "/reveal", {"path": self.md}, h)[0], 403)
+        self.assertEqual(self.launched, [])
+        # the hub page with the key: as before
+        self.assertEqual(self.req("POST", "/check", {"items": [item]}, self.PAGE)[0], 200)
+        self.assertEqual(self.req("GET", "/roots?files_port=1", None, self.PAGE)[0], 200)
 
 
 if __name__ == "__main__":

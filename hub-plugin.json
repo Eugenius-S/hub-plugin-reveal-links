@@ -3,7 +3,7 @@
   "icon": "icon.png",
   "description": "Any file path in chat becomes a link, with or without backticks: a click opens the file itself in a new tab, Cmd-click (Ctrl-click on Windows) shows it in Finder or Explorer",
   "why": "A file from a reply opens in one click, and its folder in one more",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "hub": "^1.10",
   "web": "main.js",
   "run": [

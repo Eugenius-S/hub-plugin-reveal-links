@@ -10,8 +10,6 @@
   window.open = (...a) => { __opens.push(String(a[0])); return open(...a); };
   addEventListener("error", (e) => __errors.push(String(e.message)));
   addEventListener("unhandledrejection", (e) => __errors.push(String(e.reason)));
-  const q = new URLSearchParams(location.search);
-  globalThis.__rlPorts = [Number(q.get("proc"))];
   const hub = { lang: "ru", snapshot: () => ({ files_port: Number(location.port), sessions: [] }) };
   const { default: register } = await import("/main.js");
   register(hub);

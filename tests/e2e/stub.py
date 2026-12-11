@@ -30,7 +30,8 @@ with open(note, "w", encoding="utf-8", newline="") as f:
 
 launched, opened, hub, mode = [], [], [], ["off"]
 reveal.Handler.launch = staticmethod(launched.append)
-proc = reveal.serve(range(48760, 48790))
+door = tempfile.mkdtemp(prefix="rl-door-", dir=sys.argv[1] if len(sys.argv) > 1 else None)
+proc = reveal.serve(range(48760, 48790), door=door)   # the page reads its key as the hub serves it: next to main.js
 
 
 class Page(http.server.BaseHTTPRequestHandler):
@@ -52,6 +53,8 @@ class Page(http.server.BaseHTTPRequestHandler):
             return self.send(200, open(os.path.join(HERE, "page.html"), encoding="utf-8").read(), "text/html; charset=utf-8")
         if u.path == "/main.js":
             return self.send(200, open(os.path.join(PLUGIN, "main.js"), "rb").read(), "text/javascript")
+        if u.path == "/process.json":
+            return self.send(200, open(os.path.join(door, reveal.DOOR), "rb").read(), "application/json")
         if u.path == "/api/roots":
             return self.send(200, json.dumps([{"name": "proj", "path": os.path.join(disk, *DEEP[:3])}]), "application/json")
         if u.path == "/open":   # "Files": the stand only records that it was asked
@@ -101,3 +104,4 @@ finally:
     proc.shutdown()
     page.shutdown()
     shutil.rmtree(disk, ignore_errors=True)
+    shutil.rmtree(door, ignore_errors=True)
