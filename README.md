@@ -26,8 +26,12 @@ The plugin runs `reveal.py` (Python stdlib only). It is a small server on `127.0
   tab cannot send the key, so the page asks for a one-time address first (`POST /grant`) and opens
   `GET /g/<id>/<path>`. The id is random, must be used within a minute, then lives while the tab uses it (10 minutes
   between requests, 4 hours in all: a video seeks by ranges). It opens its own file only; an HTML file's id also opens
-  the files of the same folders (its pictures). The path is resolved before the check (symlinks, junctions, `..`,
-  letter case), so a link out of a "Files" folder leads nowhere. A file in no "Files" folder opens in "Files" itself,
+  the files of the same folders (its pictures). The file is opened first and checked after: where the system says the
+  open file is (symlinks, junctions, `..` resolved) must be inside a "Files" folder, compared by the folders themselves
+  (device and file id), not by their names, and the reply is read from that same open file, ranges too. So a link out of
+  a "Files" folder leads nowhere, a link swapped in between the check and the read changes nothing, and on a
+  case-sensitive disk `files` next to `Files` is another folder. A disk without file ids (some network drives) gives
+  nothing out. A file in no "Files" folder opens in "Files" itself,
   as without the process. There is no address that serves a file by its path;
 - opens Finder or Explorer (`POST /reveal`, `POST /open`): only for a path that exists, without a shell
   (`open -R <path>` on Mac, `explorer /select,"<path>"` on Windows). `POST /open` opens only a plain folder: anything

@@ -9,8 +9,10 @@
   for a new tab (the tab cannot send the key). GET /g/<id>/<path>: the file itself, as it is; a relative address inside
   an HTML file (an image next to it) resolves under the same id. An id is random and short-lived: it must be used within
   GRANT_FIRST seconds, then lives while used (GRANT_IDLE between requests, GRANT_MAX in all: a video seeks by ranges).
-  An id gives its own file only; an HTML file's id also gives the files of the same roots (its pictures, styles). Every
-  path is resolved first (symlinks, junctions, "..", the case on Windows and Mac) and must stay inside a root.
+  An id gives its own file only; an HTML file's id also gives the files of the same roots (its pictures, styles). A file
+  is opened first and checked after: where the system says the open file is (symlinks, junctions, ".." resolved) must be
+  inside a root, compared by the folders' identity (device and file id), not by their names, and what is sent is read
+  from that same open file.
 - POST /open {path}: a folder opens in Explorer (Finder on Mac). What would run code (a Mac package such as .app, a
   file on any system) is only shown selected in its folder, never opened.
 - POST /reveal {path} | {path, cwd} | {root, rel, files_port}: the file selected in its folder (Explorer, Finder).
@@ -30,6 +32,7 @@ import os
 import re
 import secrets
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -44,7 +47,7 @@ DOOR = "process.json"         # {port, token}: the hub serves it to its own page
 HEADER = "X-Reveal-Token"
 WIN = os.name == "nt"
 MAC = sys.platform == "darwin"
-FOLD = WIN or MAC             # names are case-insensitive there
+FOLD = WIN or MAC             # names are case-insensitive there (only to find a path in a text: access goes by identity)
 LOOP = ("127.0.0.1", "localhost", "[::1]", "::1")
 LIST_TTL = 20                 # seconds a folder listing is kept
 MAX_ITEMS, MAX_TEXT = 300, 2000
@@ -197,26 +200,108 @@ def locate(body):
     return hit if hit and inside(hit, [folder]) else None
 
 
-def resolved(path):
-    """The path as the disk leads it: symlinks and junctions followed, ".." gone; folded where the disk ignores case. A
-    comparison key, not a path to open."""
-    try:
-        p = os.path.realpath(path)
-    except (OSError, ValueError):
-        return None
-    return os.path.normcase(p).casefold() if FOLD else p
+# ---- inside a root: by the folder itself, not by its name -------------------------------------------------------------
+def ident(st):
+    """(device, file id) of a stat result; None where the disk gives no id (0: some network drives), and then nothing
+    counts as inside anything."""
+    return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
+def root_ids(folders):
+    """The identities of the roots (a root that is a link or a junction: of the folder it leads to)."""
+    ids = set()
+    for f in folders:
+        if not isinstance(f, str) or not f:
+            continue
+        try:
+            i = ident(os.stat(f))
+        except (OSError, ValueError):
+            continue
+        if i:
+            ids.add(i)
+    return ids
+
+
+def under(real, ids):
+    """Is a real path (no links left in it) a root or inside one: it and its folders, up to the disk's root, compared
+    with the roots by identity, not by name. A folder named like a root in another letter case on a case-sensitive disk
+    is another folder; a link put in on the way is itself (lstat), not where it leads."""
+    if not ids or not real:
+        return False
+    p = real
+    while True:
+        try:
+            if ident(os.lstat(p)) in ids:
+                return True
+        except (OSError, ValueError):
+            return False
+        up = os.path.dirname(p)
+        if up == p:
+            return False
+        p = up
 
 
 def inside(path, folders):
-    """Does the path, resolved, stay inside one of the folders (resolved too)."""
-    p = resolved(path)
-    if not p:
+    """Does the path, resolved (links, junctions, ".."), stay inside one of the folders."""
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
         return False
-    for f in folders:
-        f = resolved(f) if isinstance(f, str) and f else None
-        if f and (p == f or p.startswith(f.rstrip("\\/") + os.sep)):
-            return True
-    return False
+    return under(real, root_ids(folders))
+
+
+def fd_path(fd):
+    """Where an open file is, as the system knows it (links and junctions resolved), or None."""
+    try:
+        if WIN:
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+            final = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+            final.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+            final.restype = wintypes.DWORD
+            size = 512
+            while True:
+                buf = ctypes.create_unicode_buffer(size)
+                n = final(msvcrt.get_osfhandle(fd), buf, size, 0)
+                if not n:
+                    return None
+                if n < size:
+                    return buf.value   # \\?\D:\... or \\?\UNC\server\share\...: lstat and dirname take it as it is
+                size = n + 1
+        if MAC:
+            import fcntl
+            return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]) or None
+        p = os.readlink(f"/proc/self/fd/{fd}")   # "... (deleted)": no such path, refused by the check
+        return p if p.startswith("/") else None
+    except (OSError, ValueError, AttributeError, ImportError):
+        return None
+
+
+def open_in(path, folders):
+    """The file at the path, opened for reading, when it is a file inside one of the folders: (file, stat), or None.
+    Opened first, checked after: the check is of the open file (where the system says it is, and that the file there is
+    this one), and what is sent is read from it, so a link swapped in between a check and a read changes nothing."""
+    path = real_path(path)
+    ids = root_ids(folders)
+    if not path or not ids:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:   # Mac and Linux: the links resolved and the last name not a link any more (no FIFO waits: O_NONBLOCK)
+        fd = os.open(path if WIN else os.path.realpath(path), flags)
+    except (OSError, ValueError):
+        return None
+    try:
+        st = os.fstat(fd)
+        where = fd_path(fd)
+        ok = (stat.S_ISREG(st.st_mode) and ident(st) is not None and under(where, ids)
+              and ident(os.lstat(where)) == ident(st))
+    except (OSError, ValueError):
+        ok = False
+    if not ok:
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb"), st
 
 
 # ---- a file for a tab: one-time addresses -----------------------------------------------------------------------------
@@ -225,10 +310,11 @@ _grants, _glock = {}, threading.Lock()
 
 def grant(path, roots, now=None):
     """An id for a file inside the roots, or None. The roots are kept with the id: a video's ranges do not ask the hub."""
-    path = real_path(path)
     folders = [f for f in (roots or {}).values() if isinstance(f, str) and f]
-    if not path or not os.path.isfile(path) or not inside(path, folders):
+    got = open_in(path, folders)
+    if not got:
         return None
+    got[0].close()
     now = time.monotonic() if now is None else now
     gid = secrets.token_urlsafe(24)
     with _glock:
@@ -236,7 +322,7 @@ def grant(path, roots, now=None):
             del _grants[k]
         while len(_grants) >= MAX_GRANTS:
             del _grants[next(iter(_grants))]
-        _grants[gid] = {"file": resolved(path), "html": os.path.splitext(path)[1].lower() in (".html", ".htm"),
+        _grants[gid] = {"file": ident(got[1]), "html": os.path.splitext(path)[1].lower() in (".html", ".htm"),
                         "roots": folders, "made": now, "used": None}
     return gid
 
@@ -248,21 +334,23 @@ def alive(g, now):
 
 
 def granted(gid, path, now=None):
-    """The real file an id gives for this path, or None: the id's own file, or for an HTML file's id a file of its roots."""
+    """The file an id gives for this path, opened: (file, stat), or None. The id's own file (the same file on the disk,
+    not the same name), or for an HTML file's id a file of its roots. The caller sends it from this file and closes it."""
     now = time.monotonic() if now is None else now
     with _glock:
         g = _grants.get(gid)
         if not g or not alive(g, now):
             _grants.pop(gid, None)
             return None
-    path = real_path(path)
-    if not path or not os.path.isfile(path) or not inside(path, g["roots"]):
+    got = open_in(path, g["roots"])
+    if not got:
         return None
-    if resolved(path) != g["file"] and not g["html"]:
+    if ident(got[1]) != g["file"] and not g["html"]:
+        got[0].close()
         return None
     with _glock:
         g["used"] = now
-    return path
+    return got
 
 
 # ---- opening ----------------------------------------------------------------------------------------------------------
@@ -407,17 +495,19 @@ class Handler(BaseHTTPRequestHandler):
         if not m:   # also the old /f/<path>: a file goes out by an id only
             return self.reply(404, {"error": "not found"})
         rel = urllib.parse.unquote(m.group(2))
-        path = granted(m.group(1), rel if WIN else "/" + rel)
-        if not path:
+        path = rel if WIN else "/" + rel
+        got = granted(m.group(1), path)
+        if not got:
             return self.reply(404, {"error": "not found"})
-        self.send_file(path)
+        with got[0] as f:
+            self.send_file(path, f, got[1].st_size)
 
-    def send_file(self, path):
+    def send_file(self, path, f, size):
+        """The open, checked file (granted), a range of it too: no second open by the path."""
         ext = os.path.splitext(path)[1].lower()
         kind = "text/plain; charset=utf-8" if ext in TEXT else mimetypes.guess_type(path)[0] or "application/octet-stream"
         if kind.startswith("text/html"):
             kind = "text/html; charset=utf-8"
-        size = os.path.getsize(path)
         start, end, code = 0, size - 1, 200
         m = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
         if m and size and (m.group(1) or m.group(2)):
@@ -445,15 +535,14 @@ class Handler(BaseHTTPRequestHandler):
         if not size:
             return
         try:
-            with open(path, "rb") as f:
-                f.seek(start)
-                left = end - start + 1
-                while left > 0:
-                    chunk = f.read(min(left, 1 << 16))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    left -= len(chunk)
+            f.seek(start)
+            left = end - start + 1
+            while left > 0:
+                chunk = f.read(min(left, 1 << 16))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                left -= len(chunk)
         except (OSError, ConnectionError):
             pass
 

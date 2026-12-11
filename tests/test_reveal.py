@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import reveal  # noqa: E402
@@ -154,6 +155,18 @@ def link(at, to):
         os.symlink(to, at)
 
 
+def gives(gid, path, now=None):
+    """What an id gives for a path: the bytes a tab would get, or None (granted opens the file; this closes it)."""
+    got = reveal.granted(gid, path, now=now)
+    if not got:
+        return None
+    if isinstance(got, str):   # 1.5.2 gave a path to open again
+        with open(got, "rb") as f:
+            return f.read()
+    with got[0] as f:
+        return f.read()
+
+
 class Grants(Disk):
     """A file for a tab goes out only inside the "Files" roots and by an id."""
     def setUp(self):
@@ -190,34 +203,84 @@ class Grants(Disk):
     def test_the_case_of_a_path_does_not_matter_where_the_disk_ignores_it(self):
         gid = reveal.grant(self.md.upper(), self.roots)
         self.assertTrue(gid)
-        self.assertTrue(reveal.granted(gid, self.md))
+        self.assertTrue(gives(gid, self.md))
         self.assertIsNone(reveal.grant(self.secret.upper(), {"p": self.proj.lower()}))
 
     def test_an_id_gives_its_own_file_and_an_html_one_its_roots(self):
         gid = reveal.grant(self.md, self.roots)
         other = os.path.join(self.deep, "pic.png")
         open(other, "w").close()
-        self.assertEqual(os.path.normcase(reveal.granted(gid, self.md)), os.path.normcase(self.md))
-        self.assertIsNone(reveal.granted(gid, other))   # a .md id gives no neighbour
+        self.assertEqual(gives(gid, self.md), "# Сценарий\nтекст\n".encode())
+        self.assertIsNone(gives(gid, other))   # a .md id gives no neighbour
         page = os.path.join(self.deep, "page.html")
         open(page, "w").close()
         hid = reveal.grant(page, self.roots)
-        self.assertTrue(reveal.granted(hid, other))       # an HTML file's picture
-        self.assertIsNone(reveal.granted(hid, self.secret))   # but nothing out of the roots
-        self.assertIsNone(reveal.granted("made-up-id-0000000000", self.md))
+        self.assertEqual(gives(hid, other), b"")       # an HTML file's picture
+        self.assertIsNone(gives(hid, self.secret))   # but nothing out of the roots
+        self.assertIsNone(gives("made-up-id-0000000000", self.md))
+
+    def test_a_folder_named_like_the_root_in_another_case_is_another_folder(self):
+        """A case-sensitive disk (a Mac volume can be one) keeps <dir>/files and <dir>/Files apart. Simulated here: the
+        system names the outside folder <dir>/files, as such a disk would; only the folders' identity tells them apart."""
+        root = os.path.join(self.root, "Files")
+        other = os.path.join(self.root, "other", "files")
+        os.makedirs(root)
+        os.makedirs(other)
+        ok = os.path.join(root, "ok.txt")
+        secret = os.path.join(other, "secret.txt")
+        for p, text in ((ok, "OK"), (secret, "KEY")):
+            with open(p, "w") as f:
+                f.write(text)
+        twin = os.path.join(self.root, "files")
+        real = os.path.realpath
+
+        def realpath(p, *a, **k):
+            r = real(p, *a, **k)
+            return twin + r[len(other):] if os.path.normcase(r).startswith(os.path.normcase(other)) else r
+
+        with mock.patch("os.path.realpath", realpath), mock.patch.object(reveal, "FOLD", True):
+            self.assertIsNone(reveal.grant(secret, {"f": root}))
+            self.assertFalse(reveal.inside(secret, [root]))
+            self.assertTrue(reveal.grant(ok, {"f": root}))
+
+    def test_on_a_case_sensitive_disk_the_folder_itself_counts(self):
+        root, twin = os.path.join(self.root, "Files"), os.path.join(self.root, "files")
+        os.makedirs(root)
+        try:
+            os.makedirs(twin)
+        except FileExistsError:
+            self.skipTest("this disk ignores case")
+        secret = os.path.join(twin, "secret.txt")
+        with open(secret, "w") as f:
+            f.write("KEY")
+        with mock.patch.object(reveal, "FOLD", True):   # the Mac's rule, on a disk that keeps the case
+            self.assertIsNone(reveal.grant(secret, {"f": root}))
+            self.assertFalse(reveal.inside(secret, [root]))
+
+    def test_no_file_id_no_file(self):
+        """A disk that gives no file id (some network drives): nothing can be told inside, nothing goes out."""
+        real = os.stat
+
+        def no_id(p, *a, **k):
+            st = real(p, *a, **k)
+            return os.stat_result(st[:1] + (0,) + st[2:])
+
+        with mock.patch("os.stat", no_id), mock.patch("os.lstat", no_id), mock.patch("os.fstat", no_id):
+            self.assertIsNone(reveal.grant(self.md, self.roots))
+            self.assertFalse(reveal.inside(self.md, [self.proj]))
 
     def test_an_id_is_short_lived(self):
         gid = reveal.grant(self.md, self.roots, now=1000)
-        self.assertIsNone(reveal.granted(gid, self.md, now=1000 + reveal.GRANT_FIRST + 1))   # never opened in time
+        self.assertIsNone(gives(gid, self.md, now=1000 + reveal.GRANT_FIRST + 1))   # never opened in time
         gid = reveal.grant(self.md, self.roots, now=2000)
-        self.assertTrue(reveal.granted(gid, self.md, now=2030))                       # opened
-        self.assertTrue(reveal.granted(gid, self.md, now=2030 + reveal.GRANT_IDLE - 1))   # a video seeks later
-        self.assertIsNone(reveal.granted(gid, self.md, now=2030 + 2 * reveal.GRANT_IDLE))   # left alone too long
+        self.assertTrue(gives(gid, self.md, now=2030))                       # opened
+        self.assertTrue(gives(gid, self.md, now=2030 + reveal.GRANT_IDLE - 1))   # a video seeks later
+        self.assertIsNone(gives(gid, self.md, now=2030 + 2 * reveal.GRANT_IDLE))   # left alone too long
         gid = reveal.grant(self.md, self.roots, now=5000)
         t = 5000
         while t < 5000 + reveal.GRANT_MAX:
             t += reveal.GRANT_IDLE - 1
-            got = reveal.granted(gid, self.md, now=t)
+            got = gives(gid, self.md, now=t)
         self.assertIsNone(got)   # used all the time, still not forever
 
 
@@ -345,6 +408,37 @@ class Server(Disk):
         self.assertEqual(self.req("GET", f"/g/{gid}/" + "/".join([".."] * 12) + self.url(secret, "/"))[0], 404)
         self.roots({})   # the hub's "Files" not reachable: nothing goes out
         self.assertEqual(self.grant(self.md)[0], 404)
+
+    def test_a_link_swapped_in_after_the_check_gives_nothing_more(self):
+        """The file is opened before it is checked and sent from that open file: a folder swapped for a link out of the
+        root between the check and the read (by anyone who can write in the root) leads nowhere."""
+        proj = os.path.join(self.root, "proj")
+        sub = os.path.join(proj, "sub")
+        outside = os.path.join(self.root, "outside")
+        os.makedirs(sub)
+        os.makedirs(outside)
+        for folder, text in ((sub, "PUBLIC"), (outside, "SECRET")):
+            with open(os.path.join(folder, "a.txt"), "w") as f:
+                f.write(text)
+        self.roots({"proj": proj})
+        code, u = self.grant(os.path.join(sub, "a.txt"))
+        self.assertEqual(code, 200)
+        checked = reveal.granted
+
+        def swap_after(*a, **k):
+            got = checked(*a, **k)
+            try:
+                os.rename(sub, sub + "-old")
+                link(sub, outside)
+            except OSError:   # Windows: the folder of an open file cannot be moved at all
+                pass
+            return got
+
+        with mock.patch.object(reveal, "granted", swap_after):
+            code, _, body = self.req("GET", u)
+            _, _, ranged = self.req("GET", u, None, {"Range": "bytes=0-2"})
+        self.assertNotIn(b"SECRET", body + ranged)
+        self.assertEqual((code, body), (200, b"PUBLIC"))
 
     def test_reveal_and_open_launch_the_file_manager(self):
         self.assertEqual(self.req("POST", "/reveal", {"path": self.md}, self.PAGE)[0], 200)
