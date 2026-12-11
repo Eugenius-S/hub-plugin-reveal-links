@@ -5,18 +5,23 @@
   longest part of it that exists on the disk: {len, path, kind: file|dir} or null. The end of a path is found by the
   folders' own listings, not guessed by the text: a name with spaces, "!" or Cyrillic is a part of the path when such a
   file is there, and "file.md, check it" ends after "file.md".
-- GET /f/<path>: the file itself, as it is (a new tab of the browser, not the hub's "Files"); a relative address inside
-  an HTML file (an image next to it) resolves to the file next to it.
-- POST /open {path}: a folder opens in Explorer (Finder on Mac).
+- POST /grant {path, files_port}: a file inside the hub's "Files" roots -> {url: "/g/<id>/<path>"}, a one-time address
+  for a new tab (the tab cannot send the key). GET /g/<id>/<path>: the file itself, as it is; a relative address inside
+  an HTML file (an image next to it) resolves under the same id. An id is random and short-lived: it must be used within
+  GRANT_FIRST seconds, then lives while used (GRANT_IDLE between requests, GRANT_MAX in all: a video seeks by ranges).
+  An id gives its own file only; an HTML file's id also gives the files of the same roots (its pictures, styles). Every
+  path is resolved first (symlinks, junctions, "..", the case on Windows and Mac) and must stay inside a root.
+- POST /open {path}: a folder opens in Explorer (Finder on Mac). What would run code (a Mac package such as .app, a
+  file on any system) is only shown selected in its folder, never opened.
 - POST /reveal {path} | {path, cwd} | {root, rel, files_port}: the file selected in its folder (Explorer, Finder).
 - GET /hello: whether the process is alive (no CORS: for a check by hand, the page reads process.json).
 
 Who gets answers: only the hub's page. Every start makes a new key and writes it with the port into process.json in the
 plugin folder; the hub serves that file only to its own page (/ext/<plugin>/process.json, same origin, the hub checks
 Host), and the page sends the key in the X-Reveal-Token header. Without the key (any other page on any localhost port,
-which knows the port range) POST /check, /reveal, /open and GET /roots answer 403 and do nothing. The second layer: Origin
-and Host must be 127.0.0.1/localhost. The files (GET /f/) go only to this computer's pages and to a tab opened directly.
-Nothing runs through a shell: the path is a real existing absolute path."""
+any program, which knows the port range) POST /check, /grant, /reveal, /open and GET /roots answer 403 and do nothing.
+The second layer: Origin and Host must be 127.0.0.1/localhost. A file goes out only by an id from /grant; the key is never
+put into an address. Nothing runs through a shell: the path is a real existing absolute path."""
 import atexit
 import hmac
 import json
@@ -47,6 +52,8 @@ TEXT = {".md", ".markdown", ".txt", ".log", ".json", ".jsonl", ".yaml", ".yml", 
         ".conf", ".env", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".css", ".sh", ".ps1", ".bat", ".cmd",
         ".sql", ".xml", ".srt", ".vtt", ".rs", ".go", ".java", ".kt", ".swift", ".c", ".h", ".cpp", ".cs", ".rb", ".lua"}
 SANDBOX = "sandbox allow-scripts allow-popups allow-forms allow-modals allow-downloads"
+GRANT_FIRST, GRANT_IDLE, GRANT_MAX = 60, 600, 4 * 3600   # seconds: to the first use, between uses, in all
+MAX_GRANTS = 500
 
 
 def norm(name):
@@ -187,10 +194,87 @@ def locate(body):
     if not folder or not isinstance(body.get("rel"), str):
         return None
     hit = real_path(os.path.join(folder, body["rel"]))
-    base = os.path.normcase(os.path.normpath(folder))
-    if hit and (os.path.normcase(hit) == base or os.path.normcase(hit).startswith(base.rstrip("\\/") + os.sep)):
-        return hit
-    return None
+    return hit if hit and inside(hit, [folder]) else None
+
+
+def resolved(path):
+    """The path as the disk leads it: symlinks and junctions followed, ".." gone; folded where the disk ignores case. A
+    comparison key, not a path to open."""
+    try:
+        p = os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
+    return os.path.normcase(p).casefold() if FOLD else p
+
+
+def inside(path, folders):
+    """Does the path, resolved, stay inside one of the folders (resolved too)."""
+    p = resolved(path)
+    if not p:
+        return False
+    for f in folders:
+        f = resolved(f) if isinstance(f, str) and f else None
+        if f and (p == f or p.startswith(f.rstrip("\\/") + os.sep)):
+            return True
+    return False
+
+
+# ---- a file for a tab: one-time addresses -----------------------------------------------------------------------------
+_grants, _glock = {}, threading.Lock()
+
+
+def grant(path, roots, now=None):
+    """An id for a file inside the roots, or None. The roots are kept with the id: a video's ranges do not ask the hub."""
+    path = real_path(path)
+    folders = [f for f in (roots or {}).values() if isinstance(f, str) and f]
+    if not path or not os.path.isfile(path) or not inside(path, folders):
+        return None
+    now = time.monotonic() if now is None else now
+    gid = secrets.token_urlsafe(24)
+    with _glock:
+        for k in [k for k, g in _grants.items() if not alive(g, now)]:
+            del _grants[k]
+        while len(_grants) >= MAX_GRANTS:
+            del _grants[next(iter(_grants))]
+        _grants[gid] = {"file": resolved(path), "html": os.path.splitext(path)[1].lower() in (".html", ".htm"),
+                        "roots": folders, "made": now, "used": None}
+    return gid
+
+
+def alive(g, now):
+    if now - g["made"] > GRANT_MAX:
+        return False
+    return now - g["made"] <= GRANT_FIRST if g["used"] is None else now - g["used"] <= GRANT_IDLE
+
+
+def granted(gid, path, now=None):
+    """The real file an id gives for this path, or None: the id's own file, or for an HTML file's id a file of its roots."""
+    now = time.monotonic() if now is None else now
+    with _glock:
+        g = _grants.get(gid)
+        if not g or not alive(g, now):
+            _grants.pop(gid, None)
+            return None
+    path = real_path(path)
+    if not path or not os.path.isfile(path) or not inside(path, g["roots"]):
+        return None
+    if resolved(path) != g["file"] and not g["html"]:
+        return None
+    with _glock:
+        g["used"] = now
+    return path
+
+
+# ---- opening ----------------------------------------------------------------------------------------------------------
+def runs_code(path):
+    """Would the system's "open" run something here instead of showing a folder: anything not a folder, and on a Mac a
+    package (a folder with an extension: .app, .pkg, .workflow, .prefPane ... — Finder opens it as an app or installer)."""
+    if not os.path.isdir(path):
+        return True
+    if MAC:
+        name = os.path.basename(os.path.normpath(path))
+        return bool(os.path.splitext(name)[1]) or os.path.exists(os.path.join(path, "Contents", "Info.plist"))
+    return False
 
 
 def reveal_command(path):
@@ -202,7 +286,9 @@ def reveal_command(path):
 
 
 def open_command(path):
-    """A folder opened in the file manager."""
+    """A folder opened in the file manager; what would run code is only shown selected (reveal_command)."""
+    if runs_code(path):
+        return reveal_command(path)
     if WIN:
         return f'explorer "{path}"'
     return ["open", path] if MAC else ["xdg-open", path]
@@ -285,6 +371,13 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(items, list):
                 return self.reply(400, {"error": "bad request"})
             return self.reply(200, {"items": [longest(x) for x in items[:MAX_ITEMS]]})
+        if route == "/grant":   # a file for a tab: only inside "Files", by an id, never by the key in an address
+            gid = grant(body.get("path"), files_roots(body.get("files_port") or 8788))
+            if not gid:
+                return self.reply(404, {"error": "not found"})
+            path = real_path(body["path"])
+            rel = "/".join(urllib.parse.quote(s, safe="") for s in re.split(r"[\\/]+", path) if s)
+            return self.reply(200, {"url": f"/g/{gid}/{rel}"})
         if route in ("/reveal", "/open"):
             path = locate(body)
             if not path:
@@ -298,19 +391,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"ok": True})
         self.reply(404, {"error": "not found"})
 
-    def file_allowed(self):
-        """A file goes to: a tab opened directly or from a page (a navigation), this computer's pages, and an HTML file
-        of its own (its images: a sandboxed page has no origin, its referrer is this server). Another site's page cannot
-        load or embed it."""
-        h = self.headers
-        site, mode, dest = h.get("Sec-Fetch-Site"), h.get("Sec-Fetch-Mode"), h.get("Sec-Fetch-Dest")
-        if site in (None, "same-origin", "same-site", "none"):
-            return True
-        if mode == "navigate" and dest == "document":
-            return True
-        ref = urllib.parse.urlsplit(h.get("Referer") or "")
-        return ref.scheme == "http" and ref.netloc == h.get("Host")
-
     def do_GET(self):
         if not loopback(self.headers.get("Host")):
             return self.reply(403, {"error": "forbidden"})
@@ -323,13 +403,12 @@ class Handler(BaseHTTPRequestHandler):
             self.ok = True
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             return self.reply(200, {"roots": files_roots((q.get("files_port") or ["8788"])[0])})
-        if not route.startswith("/f/"):
+        m = re.fullmatch(r"/g/([A-Za-z0-9_-]{16,64})/(.+)", route)
+        if not m:   # also the old /f/<path>: a file goes out by an id only
             return self.reply(404, {"error": "not found"})
-        if not self.file_allowed():
-            return self.reply(403, {"error": "forbidden"})
-        rel = urllib.parse.unquote(route[3:])
-        path = real_path(rel if WIN else "/" + rel)
-        if not path or not os.path.isfile(path):
+        rel = urllib.parse.unquote(m.group(2))
+        path = granted(m.group(1), rel if WIN else "/" + rel)
+        if not path:
             return self.reply(404, {"error": "not found"})
         self.send_file(path)
 

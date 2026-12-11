@@ -24,9 +24,19 @@ os.makedirs(deep)
 md = os.path.join(deep, "scenario-v3.md")
 with open(md, "w", encoding="utf-8", newline="") as f:
     f.write("# Сценарий v3\nкадр 1\n")
-note = os.path.join(disk, "note.txt")
+notes = os.path.join(disk, "Заметки")   # the second "Files" root
+os.makedirs(notes)
+note = os.path.join(notes, "note.txt")
 with open(note, "w", encoding="utf-8", newline="") as f:
     f.write("заметка\n")
+outside = os.path.join(disk, "outside.txt")   # on the disk, but in no "Files" root: no tab, "Files" decides
+with open(outside, "w", encoding="utf-8", newline="") as f:
+    f.write("снаружи\n")
+html = os.path.join(deep, "page.html")   # an HTML file loads a picture next to it under its own id
+shutil.copy(os.path.join(PLUGIN, "icon.png"), os.path.join(deep, "pic.png"))
+with open(html, "w", encoding="utf-8", newline="") as f:
+    f.write('<!doctype html><meta charset="utf-8"><p>страница</p><img id="pic" src="pic.png">\n')
+ROOTS = [{"name": "proj", "path": os.path.join(disk, *DEEP[:3])}, {"name": "notes", "path": notes}]
 
 launched, opened, hub, mode = [], [], [], ["off"]
 reveal.Handler.launch = staticmethod(launched.append)
@@ -56,7 +66,7 @@ class Page(http.server.BaseHTTPRequestHandler):
         if u.path == "/process.json":
             return self.send(200, open(os.path.join(door, reveal.DOOR), "rb").read(), "application/json")
         if u.path == "/api/roots":
-            return self.send(200, json.dumps([{"name": "proj", "path": os.path.join(disk, *DEEP[:3])}]), "application/json")
+            return self.send(200, json.dumps(ROOTS), "application/json")
         if u.path == "/open":   # "Files": the stand only records that it was asked
             opened.append(urllib.parse.parse_qs(u.query).get("path", [""])[0])
             return self.send(200, "files", "text/plain; charset=utf-8")
@@ -96,7 +106,7 @@ page = reveal.Server(("127.0.0.1", 0), Page)
 for s in (proc, page):
     threading.Thread(target=s.serve_forever, daemon=True).start()
 print(json.dumps({"page": page.server_address[1], "proc": proc.server_address[1], "disk": disk, "deep": deep, "md": md,
-                  "note": note, "reveal": reveal.reveal_command(md), "open": reveal.open_command(deep)},
+                  "note": note, "outside": outside, "html": html, "reveal": reveal.reveal_command(md), "open": reveal.open_command(deep)},
                  ensure_ascii=False), flush=True)
 try:
     sys.stdin.read()

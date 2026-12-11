@@ -22,16 +22,24 @@ The plugin runs `reveal.py` (Python stdlib only). It is a small server on `127.0
 48731–48738, and it:
 
 - checks which pieces of chat text are existing paths (`POST /check`), so that nothing that is not a file becomes a link;
-- serves a file as it is for a click (`GET /f/<path>`): read only, with a sandbox, to this computer only;
+- serves a file as it is for a click: read only, with a sandbox, and only a file inside the hub's "Files" folders. A
+  tab cannot send the key, so the page asks for a one-time address first (`POST /grant`) and opens
+  `GET /g/<id>/<path>`. The id is random, must be used within a minute, then lives while the tab uses it (10 minutes
+  between requests, 4 hours in all: a video seeks by ranges). It opens its own file only; an HTML file's id also opens
+  the files of the same folders (its pictures). The path is resolved before the check (symlinks, junctions, `..`,
+  letter case), so a link out of a "Files" folder leads nowhere. A file in no "Files" folder opens in "Files" itself,
+  as without the process. There is no address that serves a file by its path;
 - opens Finder or Explorer (`POST /reveal`, `POST /open`): only for a path that exists, without a shell
-  (`open -R <path>` on Mac, `explorer /select,"<path>"` on Windows).
+  (`open -R <path>` on Mac, `explorer /select,"<path>"` on Windows). `POST /open` opens only a plain folder: anything
+  that would run (a Mac package such as `.app`, `.pkg`, `.workflow`; any file, such as `.exe`, `.lnk`, `.bat` or a
+  script) is only shown selected in its folder.
 
 It answers only the hub's page. On every start it makes a new key and writes it with its port into `process.json` in
 the plugin folder; the hub serves that file only to its own page (same origin, the hub checks `Host`, no CORS for other
 pages), and the page sends the key in the `X-Reveal-Token` header. A request without the key, from any other page on
-any `localhost` port, gets 403: no path is checked, no window opens, and the refusal carries no CORS header. `Origin`
-and `Host` must still be `localhost` or `127.0.0.1` (the second layer). A file tab (`GET /f/<path>`) stays as before:
-a tab opened directly or a page of this computer. Without the process the plugin works as before: a click opens the
+any `localhost` port or any program of the computer, gets 403: no path is checked, no window opens, no file is given
+out, and the refusal carries no CORS header. The key is never put into an address. `Origin` and `Host` must still be
+`localhost` or `127.0.0.1` (the second layer). Without the process the plugin works as before: a click opens the
 hub's "Files".
 
 Install: Settings -> Plugins -> Available -> reveal-links. The process is a separate right: the hub asks to allow it.

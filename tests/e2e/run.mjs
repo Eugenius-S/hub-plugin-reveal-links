@@ -120,6 +120,8 @@ try {
   await add("missing", `<p>Нет: ${esc(fwd(S.deep))}/scenario-v9.md и ${esc(fwd(S.disk))}/нет такой/x.md</p>`);
   await add("wait", `<p>Ждёт: <span class="path-wait">${esc(fwd(S.note))}</span></p>`);
   await add("core", `<p><a href="http://127.0.0.1:${S.page}/#/proj/${rel}?session=s1" data-path="${esc(fwd(S.md))}">scenario-v3.md</a></p>`);
+  await add("outside", `<p>Вне: ${esc(fwd(S.outside))}</p>`);
+  await add("html", `<p>Страница: ${esc(fwd(S.html))}</p>`);
 
   // 1. a path with spaces, "!" and Cyrillic, no backticks: the link is exactly the path, the sentence goes on as text
   const plain = await until(`document.querySelector("#plain a.rl-link")?.textContent`);
@@ -142,14 +144,41 @@ try {
   await closeOthers();
   await click("#plain a.rl-link");
   await until("true", 100);
-  for (let i = 0; i < 40 && !others().some((u) => u.includes("/f/")); i++) await sleep(100);
+  for (let i = 0; i < 40 && !others().some((u) => u.includes("/g/")); i++) await sleep(100);
   const tabs = others();
-  check(tabs.length === 1 && tabs[0].startsWith(`http://127.0.0.1:${S.proc}/f/`), "a click opens one new tab with the file", tabs.join(" "));
+  check(tabs.length === 1 && tabs[0].startsWith(`http://127.0.0.1:${S.proc}/g/`), "a click opens one new tab with the file", tabs.join(" "));
   if (tabs.length) check((await tabText(tabs[0])).includes("Сценарий v3"), "the tab shows the file as it is");
-  check(!(await js("location.href")).includes("/f/"), "the hub page stays where it was");
+  check(!(await js("location.href")).includes("/g/"), "the hub page stays where it was");
   check(await js("__errors.length") === 0, "no errors on the page", await js("JSON.stringify(__errors)"));
   let rec = await record();
   check(rec.opened.length === 0 && rec.launched.length === 0, "a click opens neither Files nor Explorer", JSON.stringify(rec));
+  const token = (await (await fetch(`http://127.0.0.1:${S.page}/process.json`)).json()).token;
+  check(tabs.length === 1 && !tabs[0].includes(token), "the key is not in the tab's address");
+  // any program of this computer: no file by its path, no file by a made-up id
+  const direct = await fetch(`http://127.0.0.1:${S.proc}/f/${fwd(S.md).split("/").filter(Boolean).map(encodeURIComponent).join("/")}`);
+  check(direct.status === 404, "the old /f/<path> gives no file", direct.status);
+  const forged = await fetch(`http://127.0.0.1:${S.proc}/g/${"A".repeat(32)}/${fwd(S.md).split("/").filter(Boolean).map(encodeURIComponent).join("/")}`);
+  check(forged.status === 404, "a made-up id gives no file", forged.status);
+
+  // 4a. a file in no "Files" root: no tab of the process, "Files" decides
+  await closeOthers();
+  await click("#outside a.rl-link");
+  for (let i = 0; i < 40 && !(await record()).opened.length; i++) await sleep(100);
+  await sleep(300);
+  rec = await record();
+  check(rec.opened.length === 1 && others().length === 1 && !others()[0].includes("/g/"),
+    "a file outside the roots opens in Files, not from the process", JSON.stringify(rec.opened) + " " + others().join(" "));
+  // 4b. an HTML file shows a picture next to it (its own id)
+  await closeOthers();
+  await click("#html a.rl-link");
+  for (let i = 0; i < 40 && !others().some((u) => u.includes("/g/")); i++) await sleep(100);
+  const htab = others().find((u) => u.includes("/g/"));
+  if (htab) {
+    const id = [...targets].find(([, u]) => u === htab)[0];
+    const { sessionId } = await cdp("Target.attachToTarget", { targetId: id, flatten: true });
+    check(await until("document.getElementById('pic')?.complete && document.getElementById('pic').naturalWidth > 0", 8000, sessionId),
+      "an HTML file loads the picture next to it");
+  } else check(false, "an HTML file opens in a tab", others().join(" "));
 
   // 5. a double click opens it once
   await closeOthers();
@@ -178,9 +207,9 @@ try {
   await until(`document.querySelector("#core a")?.dataset.reveal || true`);
   await sleep(300);
   await click("#core a");
-  for (let i = 0; i < 40 && !others().some((u) => u.includes("/f/")); i++) await sleep(100);
+  for (let i = 0; i < 40 && !others().some((u) => u.includes("/g/")); i++) await sleep(100);
   const core = others();
-  check(core.length === 1 && core[0].startsWith(`http://127.0.0.1:${S.proc}/f/`), "a click on a core file link opens the file", core.join(" "));
+  check(core.length === 1 && core[0].startsWith(`http://127.0.0.1:${S.proc}/g/`), "a click on a core file link opens the file", core.join(" "));
   if (core.length) check((await tabText(core[0])).includes("Сценарий v3"), "…the same file");
   await closeOthers();
   await click("#core a", { modifiers: MOD });
@@ -221,9 +250,9 @@ try {
     await closeOthers();
     await mode(m);
     await click("#plain a.rl-link");
-    for (let i = 0; i < 40 && !others().some((u) => u.includes("/f/")); i++) await sleep(100);
+    for (let i = 0; i < 40 && !others().some((u) => u.includes("/g/")); i++) await sleep(100);
     const t = others();
-    check(t.length === 1 && t[0].startsWith(`http://127.0.0.1:${S.proc}/f/`), `refused (${m}): the file opens in a tab as before`,
+    check(t.length === 1 && t[0].startsWith(`http://127.0.0.1:${S.proc}/g/`), `refused (${m}): the file opens in a tab as before`,
       t.join(" "));
     check((await launches()).length === 1, `refused (${m}): the hub was asked once`);
   }
@@ -232,7 +261,7 @@ try {
   await closeOthers();
   await mode("ok");
   await click("#wait a.rl-link");
-  for (let i = 0; i < 40 && !others().some((u) => u.includes("/f/")); i++) await sleep(100);
+  for (let i = 0; i < 40 && !others().some((u) => u.includes("/g/")); i++) await sleep(100);
   check(others().length === 1, "a click on a .txt opens it in a tab as before", others().join(" "));
   check((await hubAsked()).length === 0, "…and asks the hub nothing", JSON.stringify(await hubAsked()));
 

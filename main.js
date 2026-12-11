@@ -47,11 +47,11 @@ function findProcess() {
   return looking;
 }
 const keyed = (extra = {}) => ({ ...extra, [KEY_HEADER]: key });
-async function call(route, body) {
+async function call(route, body, ms = 8000) {
   if (!base) return null;
   try {
     const r = await fetch(base + route, { method: "POST", headers: keyed({ "Content-Type": "application/json" }),
-      body: JSON.stringify(body), signal: AbortSignal.timeout(8000) });
+      body: JSON.stringify(body), signal: AbortSignal.timeout(ms) });
     if (r.status === 403) { base = null; lastLook = 0; }   // a new start has a new key: read it again next time
     return r.ok ? await r.json() : null;
   } catch {
@@ -59,8 +59,15 @@ async function call(route, body) {
     return null;
   }
 }
-// the file itself, from the process: /f/<path>, so a relative address inside an HTML file finds its neighbours
-const fileUrl = (path) => `${base}/f/${path.split(/[\\/]+/).filter(Boolean).map(encodeURIComponent).join("/")}`;
+// the file itself, from the process: a tab cannot send the key, so the process gives a one-time address for this file
+// (/g/<id>/<path>: a relative address inside an HTML file finds its neighbours under the same id). Only a file inside the
+// hub's "Files" roots gets one; null otherwise (the click then opens "Files", as without the process)
+const GRANT_MS = 1500;
+async function fileUrl(path, snap) {
+  const at = base;
+  const r = await call("/grant", { path, files_port: Number(snap?.files_port || 8788) }, GRANT_MS);
+  return at && typeof r?.url === "string" && r.url.startsWith("/g/") ? at + r.url : null;
+}
 
 // ---- a .md file in its app ------------------------------------------------------------------------------------------
 // The hub can open a .md file in this computer's app for it (its setting files.open_md_in_app, POST /api/launch on the
@@ -164,7 +171,9 @@ function candidates(text) {
 
 function makeLink(hub, hit, text) {
   const a = document.createElement("a");
-  a.href = fileUrl(hit.path);
+  // the address a middle click or "open in a new tab" takes: "Files" (a plain click asks the process, see the click)
+  const port = String(hub.snapshot?.()?.files_port || 8788);
+  a.href = `${location.protocol}//${location.hostname}:${port}/open?path=${encodeURIComponent(hit.path)}`;
   a.target = "_blank";
   a.rel = "noopener";
   a.className = "rl-link";
@@ -317,11 +326,15 @@ export default function register(hub) {
       call(reveal ? "/reveal" : "/open", t.ask).then((r) => { if (!r) files(); });
       return;
     }
-    // what a plain click on a file did before: the file itself in a new tab, or "Files" without the process
-    const tab = base && t.path && cached(t.path) !== null ? fileUrl(t.path) : t.files;
-    const before = () => { if (tab) window.open(tab, "_blank", "noopener"); };
-    if (!MD.test(t.path || t.ask.rel || t.ask.path || "")) return before();
+    // a plain click on a file: the file itself in a new tab by a one-time address, or "Files" (no process, not in
+    // "Files" roots). The address is asked after the click: the tab still opens within the click's own few seconds
+    const before = async () => {
+      const tab = (base && t.path && cached(t.path) !== null && await fileUrl(t.path, hub.snapshot())) || t.files;
+      if (tab) window.open(tab, "_blank", "noopener");
+    };
     if (launching) return;   // the first click is still asking
-    launching = launchMd(t).then((ok) => { if (!ok) before(); }).finally(() => { launching = null; });
+    const md = MD.test(t.path || t.ask.rel || t.ask.path || "");
+    launching = (md ? launchMd(t) : Promise.resolve(false)).then((ok) => (ok ? null : before()))
+      .finally(() => { launching = null; });
   }, true);
 }

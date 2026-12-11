@@ -109,6 +109,117 @@ class Locate(Disk):
         elif reveal.MAC:
             self.assertEqual(cmd, ["open", "-R", self.md])
 
+    def as_os(self, os_name):
+        """open_command as on another system (the flags only: the paths are this disk's)."""
+        old = reveal.WIN, reveal.MAC
+        reveal.WIN, reveal.MAC = os_name == "windows", os_name == "mac"
+        self.addCleanup(lambda: setattr(reveal, "WIN", old[0]) or setattr(reveal, "MAC", old[1]))
+
+    def test_a_mac_package_is_shown_not_opened(self):
+        """`open Foo.app` starts the app; any folder with an extension (.app, .pkg, .workflow ...) or with
+        Contents/Info.plist is a package to Finder: it is only shown selected."""
+        app = os.path.join(self.root, "Calc.app")
+        os.makedirs(os.path.join(app, "Contents"))
+        bundle = os.path.join(self.root, "NoExt")
+        os.makedirs(os.path.join(bundle, "Contents"))
+        open(os.path.join(bundle, "Contents", "Info.plist"), "w").close()
+        self.as_os("mac")
+        for p in (app, os.path.join(self.root, "x.workflow"), bundle):
+            os.makedirs(p, exist_ok=True)
+            self.assertEqual(reveal.open_command(p), ["open", "-R", p], p)
+        self.assertEqual(reveal.open_command(self.deep), ["open", self.deep])   # a plain folder opens
+
+    def test_a_file_is_never_opened_by_the_system_only_shown(self):
+        """On every system "open" of a file runs it when it is a program (.exe, .lnk, .bat, .ps1, .msi; an executable on
+        Linux): open_command gives a file only the reveal."""
+        for name in ("run.exe", "go.lnk", "x.bat", "x.cmd", "x.ps1", "x.vbs", "setup.msi", "tool.sh"):
+            p = os.path.join(self.root, name)
+            open(p, "w").close()
+            for system, want in (("windows", f'explorer /select,"{p}"'), ("mac", ["open", "-R", p]),
+                                 ("linux", ["xdg-open", self.root])):
+                self.as_os(system)
+                self.assertEqual(reveal.open_command(p), want, (system, name))
+        self.as_os("windows")
+        self.assertEqual(reveal.open_command(self.deep), f'explorer "{self.deep}"')
+        self.as_os("linux")
+        self.assertEqual(reveal.open_command(self.deep), ["xdg-open", self.deep])
+
+
+def link(at, to):
+    """A folder link that leads out: a junction on Windows (no admin rights needed), a symlink elsewhere."""
+    if os.name == "nt":
+        import subprocess
+        subprocess.run(["cmd", "/c", "mklink", "/J", at, to], check=True, capture_output=True)
+    else:
+        os.symlink(to, at)
+
+
+class Grants(Disk):
+    """A file for a tab goes out only inside the "Files" roots and by an id."""
+    def setUp(self):
+        super().setUp()
+        self.proj = os.path.join(self.root, *DEEP[:3])
+        self.secret_dir = os.path.join(self.root, "secret")
+        os.makedirs(self.secret_dir)
+        self.secret = os.path.join(self.secret_dir, "id_rsa")
+        with open(self.secret, "w") as f:
+            f.write("KEY")
+        self.roots = {"proj": self.proj}
+        reveal._grants.clear()
+
+    def test_only_inside_a_root(self):
+        self.assertTrue(reveal.grant(self.md, self.roots))
+        self.assertIsNone(reveal.grant(self.secret, self.roots))
+        self.assertIsNone(reveal.grant(self.secret, {}))
+        self.assertIsNone(reveal.grant(self.deep, self.roots))   # a folder is not a file
+        # "..": out of the root by the text
+        self.assertIsNone(reveal.grant(os.path.join(self.proj, "..", "..", "..", "secret", "id_rsa"), self.roots))
+
+    def test_a_link_out_of_the_root_is_followed_before_the_check(self):
+        out = os.path.join(self.proj, "out")
+        link(out, self.secret_dir)
+        self.assertTrue(os.path.isfile(os.path.join(out, "id_rsa")))
+        self.assertIsNone(reveal.grant(os.path.join(out, "id_rsa"), self.roots))
+        # a root that is itself a link: its real folder counts
+        alias = os.path.join(self.root, "alias")
+        link(alias, self.proj)
+        self.assertTrue(reveal.grant(os.path.join(alias, *DEEP[3:], "scenario-v3.md"), {"p": alias}))
+        self.assertTrue(reveal.grant(self.md, {"p": alias}))
+
+    @unittest.skipUnless(reveal.FOLD, "case-insensitive file systems only")
+    def test_the_case_of_a_path_does_not_matter_where_the_disk_ignores_it(self):
+        gid = reveal.grant(self.md.upper(), self.roots)
+        self.assertTrue(gid)
+        self.assertTrue(reveal.granted(gid, self.md))
+        self.assertIsNone(reveal.grant(self.secret.upper(), {"p": self.proj.lower()}))
+
+    def test_an_id_gives_its_own_file_and_an_html_one_its_roots(self):
+        gid = reveal.grant(self.md, self.roots)
+        other = os.path.join(self.deep, "pic.png")
+        open(other, "w").close()
+        self.assertEqual(os.path.normcase(reveal.granted(gid, self.md)), os.path.normcase(self.md))
+        self.assertIsNone(reveal.granted(gid, other))   # a .md id gives no neighbour
+        page = os.path.join(self.deep, "page.html")
+        open(page, "w").close()
+        hid = reveal.grant(page, self.roots)
+        self.assertTrue(reveal.granted(hid, other))       # an HTML file's picture
+        self.assertIsNone(reveal.granted(hid, self.secret))   # but nothing out of the roots
+        self.assertIsNone(reveal.granted("made-up-id-0000000000", self.md))
+
+    def test_an_id_is_short_lived(self):
+        gid = reveal.grant(self.md, self.roots, now=1000)
+        self.assertIsNone(reveal.granted(gid, self.md, now=1000 + reveal.GRANT_FIRST + 1))   # never opened in time
+        gid = reveal.grant(self.md, self.roots, now=2000)
+        self.assertTrue(reveal.granted(gid, self.md, now=2030))                       # opened
+        self.assertTrue(reveal.granted(gid, self.md, now=2030 + reveal.GRANT_IDLE - 1))   # a video seeks later
+        self.assertIsNone(reveal.granted(gid, self.md, now=2030 + 2 * reveal.GRANT_IDLE))   # left alone too long
+        gid = reveal.grant(self.md, self.roots, now=5000)
+        t = 5000
+        while t < 5000 + reveal.GRANT_MAX:
+            t += reveal.GRANT_IDLE - 1
+            got = reveal.granted(gid, self.md, now=t)
+        self.assertIsNone(got)   # used all the time, still not forever
+
 
 class Server(Disk):
     def setUp(self):
@@ -142,9 +253,19 @@ class Server(Disk):
         c.close()
         return out
 
-    def url(self, path):
+    def url(self, path, prefix="/f/"):
         from urllib.parse import quote
-        return "/f/" + "/".join(quote(s, safe="") for s in path.replace("\\", "/").split("/") if s)
+        return prefix + "/".join(quote(s, safe="") for s in path.replace("\\", "/").split("/") if s)
+
+    def roots(self, roots):
+        old = reveal.files_roots
+        reveal.files_roots = lambda port: roots
+        self.addCleanup(setattr, reveal, "files_roots", old)
+
+    def grant(self, path, headers=None):
+        """-> (status, the tab's address or None)."""
+        code, _, body = self.req("POST", "/grant", {"path": path, "files_port": 1}, self.PAGE if headers is None else headers)
+        return code, json.loads(body).get("url") if code == 200 else None
 
     def test_hello_and_the_port_after_a_taken_one(self):
         code, _, body = self.req("GET", "/hello")
@@ -174,26 +295,56 @@ class Server(Disk):
         self.assertIn(reveal.HEADER, h["Access-Control-Allow-Headers"])
 
     def test_the_file_as_it_is_with_a_range(self):
-        code, h, body = self.req("GET", self.url(self.md), None, {"Sec-Fetch-Site": "same-site"})
+        self.roots({"proj": self.root})
+        code, u = self.grant(self.md)
+        self.assertEqual(code, 200)
+        self.assertTrue(u.startswith("/g/"))
+        self.assertNotIn(self.key["token"], u)   # the key is never in an address
+        code, h, body = self.req("GET", u)
         self.assertEqual(code, 200)
         self.assertEqual(h["Content-Type"], "text/plain; charset=utf-8")
         self.assertIn("sandbox", h["Content-Security-Policy"])
         self.assertEqual(body.decode("utf-8"), "# Сценарий\nтекст\n")
-        code, h, body = self.req("GET", self.url(self.md), None, {"Range": "bytes=2-5"})
+        code, h, body = self.req("GET", u, None, {"Range": "bytes=2-5"})
         self.assertEqual((code, h["Content-Range"]), (206, f"bytes 2-5/{os.path.getsize(self.md)}"))
         self.assertEqual(len(body), 4)
-        self.assertEqual(self.req("GET", self.url(self.deep))[0], 404)   # a folder is not a file
-        self.assertEqual(self.req("GET", self.url(self.md + "x"))[0], 404)
-
-    def test_another_site_cannot_load_or_embed_a_file_but_may_open_it(self):
-        u = self.url(self.md)
-        no = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image"}
-        self.assertEqual(self.req("GET", u, None, no)[0], 403)
-        self.assertEqual(self.req("GET", u, None, {**no, "Sec-Fetch-Dest": "iframe", "Sec-Fetch-Mode": "navigate"})[0], 403)
-        self.assertEqual(self.req("GET", u, None, {**no, "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"})[0], 200)
-        # an HTML file of its own (sandboxed, no origin) loads its neighbours: the referrer is this server
-        self.assertEqual(self.req("GET", u, None, {**no, "Referer": f"http://127.0.0.1:{self.port}/f/x.html"})[0], 200)
+        self.assertEqual(self.grant(self.deep)[0], 404)   # a folder is not a file
+        self.assertEqual(self.grant(self.md + "x")[0], 404)
         self.assertEqual(self.req("GET", u, None, {"Host": f"evil.example:{self.port}"})[0], 403)
+
+    def test_no_file_by_its_path_without_the_key(self):
+        """Any program of this computer (curl: no Sec-Fetch-Site, no Origin) gets no file by its path, not even one in a
+        root: ~/.ssh and .env stay closed."""
+        self.roots({"proj": self.root})
+        for headers in ({}, {"Sec-Fetch-Site": "none"}, {"Sec-Fetch-Site": "same-origin"},
+                        {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}):
+            code, _, body = self.req("GET", self.url(self.md), None, headers)
+            self.assertNotEqual(code, 200, headers)
+            self.assertNotIn("Сценарий".encode(), body)
+            self.assertNotEqual(self.req("GET", self.url(self.md, "/g/" + "A" * 32 + "/"), None, headers)[0], 200)
+        for h in ({}, {"Origin": "http://localhost:3000"}, {"Origin": "http://localhost:3000", reveal.HEADER: "wrong"}):
+            self.assertEqual(self.grant(self.md, h)[0], 403, h)
+
+    def test_a_file_out_of_the_roots_gets_no_address(self):
+        secret_dir = os.path.join(self.root, "secret")
+        os.makedirs(secret_dir)
+        secret = os.path.join(secret_dir, ".env")
+        with open(secret, "w") as f:
+            f.write("TOKEN=1")
+        proj = os.path.join(self.root, *DEEP[:3])
+        self.roots({"proj": proj})
+        self.assertEqual(self.grant(self.md)[0], 200)
+        self.assertEqual(self.grant(secret)[0], 404)
+        self.assertEqual(self.grant(os.path.join(proj, "..", "..", "..", "secret", ".env"))[0], 404)
+        link(os.path.join(proj, "out"), secret_dir)
+        self.assertEqual(self.grant(os.path.join(proj, "out", ".env"))[0], 404)
+        # an id of a .md file does not open another file by its path, even in the same root
+        _, u = self.grant(self.md)
+        gid = u.split("/")[2]
+        self.assertEqual(self.req("GET", self.url(secret, f"/g/{gid}/"))[0], 404)
+        self.assertEqual(self.req("GET", f"/g/{gid}/" + "/".join([".."] * 12) + self.url(secret, "/"))[0], 404)
+        self.roots({})   # the hub's "Files" not reachable: nothing goes out
+        self.assertEqual(self.grant(self.md)[0], 404)
 
     def test_reveal_and_open_launch_the_file_manager(self):
         self.assertEqual(self.req("POST", "/reveal", {"path": self.md}, self.PAGE)[0], 200)
@@ -223,7 +374,7 @@ class Server(Disk):
         for key in (None, "", "wrong", self.key["token"][:-1] + "x"):
             h = dict(local, **({reveal.HEADER: key} if key is not None else {}))
             for route, body in (("/check", {"items": [item]}), ("/reveal", {"path": self.md}),
-                                ("/open", {"path": self.deep})):
+                                ("/open", {"path": self.deep}), ("/grant", {"path": self.md})):
                 code, hdrs, out = self.req("POST", route, body, h)
                 self.assertEqual(code, 403, (route, key))
                 self.assertNotIn("Access-Control-Allow-Origin", hdrs)
